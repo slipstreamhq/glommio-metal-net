@@ -105,6 +105,8 @@ pub struct SharedIpConfig {
     prefix_len: AtomicU8,
     has_gateway: AtomicBool,
     gateway_be: AtomicU32,
+    has_dns: AtomicBool,
+    dns_be: AtomicU32,
     arp_version: AtomicU64,
     arp_next: AtomicU8,
     arp_ip: [AtomicU32; SHARED_ARP_SLOTS],
@@ -127,6 +129,8 @@ impl SharedIpConfig {
             prefix_len: AtomicU8::new(0),
             has_gateway: AtomicBool::new(false),
             gateway_be: AtomicU32::new(0),
+            has_dns: AtomicBool::new(false),
+            dns_be: AtomicU32::new(0),
             arp_version: AtomicU64::new(0),
             arp_next: AtomicU8::new(0),
             arp_ip: [
@@ -240,11 +244,37 @@ impl SharedIpConfig {
         self.version.fetch_add(1, Ordering::Release);
     }
 
+    /// Publishes an optional primary DNSv4 server learned via DHCPv4 or fallback.
+    pub fn publish_dns(&self, dns: Option<Ipv4Address>) {
+        match dns {
+            Some(ip) => {
+                self.dns_be
+                    .store(u32::from_be_bytes(ip.octets()), Ordering::Relaxed);
+                self.has_dns.store(true, Ordering::Release);
+            }
+            None => {
+                self.has_dns.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    /// Returns the currently published primary DNSv4 server, if any.
+    pub fn dns_server(&self) -> Option<Ipv4Address> {
+        if self.has_dns.load(Ordering::Acquire) {
+            Some(Ipv4Address::from_octets(
+                self.dns_be.load(Ordering::Relaxed).to_be_bytes(),
+            ))
+        } else {
+            None
+        }
+    }
+
     /// Clears the published IPv4 configuration (for example on DHCP deconfigure).
     pub fn clear(&self) {
         self.version.fetch_add(1, Ordering::Release);
         self.has_ip.store(false, Ordering::Relaxed);
         self.has_gateway.store(false, Ordering::Relaxed);
+        self.has_dns.store(false, Ordering::Release);
         self.version.fetch_add(1, Ordering::Release);
     }
 
@@ -760,6 +790,7 @@ pub struct MetalNetStack<'a> {
     busy_poll_window_ns: u64,
     last_activity_ns: u64,
     leased_ip: Option<Ipv4Cidr>,
+    dns_server: Option<Ipv4Address>,
     using_fallback: bool,
 }
 
@@ -812,6 +843,7 @@ impl<'a> MetalNetStack<'a> {
                 .unwrap_or(u64::MAX),
             last_activity_ns: 0,
             leased_ip: None,
+            dns_server: None,
             using_fallback: false,
         }
     }
@@ -847,6 +879,7 @@ impl<'a> MetalNetStack<'a> {
                 .unwrap_or(u64::MAX),
             last_activity_ns: 0,
             leased_ip: None,
+            dns_server: None,
             using_fallback: false,
         };
         let _ = stack.sync_secondary_ip();
@@ -876,6 +909,27 @@ impl<'a> MetalNetStack<'a> {
     #[inline]
     pub fn sockets_mut(&mut self) -> &mut SocketSet<'a> {
         &mut self.sockets
+    }
+
+    /// Mutable access to the underlying `smoltcp` [`Interface`].
+    #[inline]
+    pub fn interface_mut(&mut self) -> &mut Interface {
+        &mut self.iface
+    }
+
+    /// Splits simultaneous mutable borrows of the `smoltcp` [`smoltcp::iface::Context`]
+    /// and [`SocketSet`] for opening outbound TCP client connections (`tcp::Socket::connect`).
+    #[inline]
+    pub fn context_and_sockets_mut(
+        &mut self,
+    ) -> (&mut smoltcp::iface::Context, &mut SocketSet<'a>) {
+        (self.iface.context(), &mut self.sockets)
+    }
+
+    /// Primary IPv4 DNS resolver learned via DHCPv4 (or synced from Core 0), if any.
+    #[inline]
+    pub const fn dns_server(&self) -> Option<Ipv4Address> {
+        self.dns_server
     }
 
     /// Human-readable NIC driver label (`"aws-ena"` or `"virtio-net"`).
@@ -1002,19 +1056,24 @@ impl<'a> MetalNetStack<'a> {
         self.iface.update_ip_addrs(|addrs| addrs.clear());
         self.iface.routes_mut().remove_default_ipv4_route();
         self.leased_ip = None;
+        self.dns_server = None;
     }
 
     fn sync_secondary_ip(&mut self) -> Option<IpChange> {
         let shared = self.shared_ip.as_ref()?;
+        let dns = shared.dns_server();
         let ver = shared.version();
         if ver == self.observed_ip_version {
+            self.dns_server = dns;
             return None;
         }
         let (snap_ver, maybe_ip) = shared.snapshot();
+        let dns = shared.dns_server();
         self.observed_ip_version = snap_ver;
         match maybe_ip {
             Some((cidr, router)) => {
                 self.apply_ipv4(cidr, router);
+                self.dns_server = dns;
                 self.using_fallback = false;
                 Some(IpChange::DhcpConfigured { cidr, router })
             }
@@ -1035,7 +1094,7 @@ impl<'a> MetalNetStack<'a> {
 
         if let Some(dhcp_h) = self.dhcp_handle {
             enum DhcpAction {
-                Configured(Ipv4Cidr, Option<Ipv4Address>),
+                Configured(Ipv4Cidr, Option<Ipv4Address>, Option<Ipv4Address>),
                 Deconfigured,
             }
             let dhcp_action = self
@@ -1043,15 +1102,21 @@ impl<'a> MetalNetStack<'a> {
                 .get_mut::<dhcpv4::Socket<'_>>(dhcp_h)
                 .poll()
                 .map(|event| match event {
-                    DhcpEvent::Configured(cfg) => DhcpAction::Configured(cfg.address, cfg.router),
+                    DhcpEvent::Configured(cfg) => DhcpAction::Configured(
+                        cfg.address,
+                        cfg.router,
+                        cfg.dns_servers.first().copied(),
+                    ),
                     DhcpEvent::Deconfigured => DhcpAction::Deconfigured,
                 });
             if let Some(action) = dhcp_action {
                 match action {
-                    DhcpAction::Configured(cidr, router) => {
+                    DhcpAction::Configured(cidr, router, dns) => {
                         self.apply_ipv4(cidr, router);
+                        self.dns_server = dns;
                         self.using_fallback = false;
                         if let Some(ref shared) = self.shared_ip {
+                            shared.publish_dns(dns);
                             shared.publish(cidr, router);
                         }
                         ip_change = Some(IpChange::DhcpConfigured { cidr, router });
@@ -1071,9 +1136,16 @@ impl<'a> MetalNetStack<'a> {
                 && let Some(fb) = self.fallback_ipv4
                 && Duration::from_millis(uptime_ms) >= fb.after
             {
+                let fallback_dns = if fb.gateway == Some(Ipv4Address::new(10, 0, 2, 2)) {
+                    Some(Ipv4Address::new(10, 0, 2, 3))
+                } else {
+                    fb.gateway
+                };
                 self.apply_ipv4(fb.cidr, fb.gateway);
+                self.dns_server = fallback_dns;
                 self.using_fallback = true;
                 if let Some(ref shared) = self.shared_ip {
+                    shared.publish_dns(fallback_dns);
                     shared.publish(fb.cidr, fb.gateway);
                 }
                 ip_change = Some(IpChange::StaticFallback {

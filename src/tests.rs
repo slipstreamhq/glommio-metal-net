@@ -396,3 +396,603 @@ fn http_server_helpers_parse_keepalive_content_length_and_queries() {
     push_u64_ascii_str(&mut s, 987_654_321);
     assert_eq!(s, "0,987654321");
 }
+
+#[cfg(feature = "tls")]
+#[test]
+fn metal_tls_client_session_handshakes_and_exchanges_with_server_session() {
+    use alloc::{sync::Arc, vec, vec::Vec};
+    use rustls::RootCertStore;
+    use rustls_pki_types::ServerName;
+
+    use crate::tls::{
+        MetalTimeProvider, MetalTlsClientSession, MetalTlsSession,
+        build_tls13_client_config_with_roots, build_tls13_server_config,
+        generate_self_signed_ed25519, seed_metal_rng,
+    };
+
+    seed_metal_rng(b"glommio-metal-net-tls-client-session-test");
+    fn test_now() -> u64 {
+        1_766_000_000
+    }
+
+    let (cert, key) = generate_self_signed_ed25519("s3.metal.local", &[[127, 0, 0, 1]]);
+    let time_provider = Arc::new(MetalTimeProvider::new(test_now));
+
+    let server_cfg = build_tls13_server_config(
+        vec![cert.clone()],
+        key,
+        Arc::clone(&time_provider) as Arc<dyn rustls::time_provider::TimeProvider>,
+    )
+    .expect("server TLS config");
+    let mut roots = RootCertStore::empty();
+    roots.add(cert).expect("add Ed25519 root");
+    let client_cfg =
+        build_tls13_client_config_with_roots(roots, time_provider).expect("client cfg");
+
+    let mut server = MetalTlsSession::new(server_cfg).expect("server session");
+    let mut client = MetalTlsClientSession::new(
+        client_cfg,
+        ServerName::try_from("s3.metal.local").expect("SNI"),
+    )
+    .expect("client session");
+
+    let req_payload =
+        b"GET /bucket/obj HTTP/1.1\r\nHost: s3.metal.local\r\nConnection: close\r\n\r\n";
+    let resp_payload = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
+    client.queue_plaintext(req_payload);
+
+    let mut s_plain = Vec::new();
+    let mut c_plain = Vec::new();
+    let mut replied = false;
+
+    for _ in 0..64 {
+        let _ = client.poll(&mut c_plain).expect("client poll");
+        let c_tx = client.pending_ciphertext().to_vec();
+        if !c_tx.is_empty() {
+            server.feed_ciphertext(&c_tx);
+            client.consume_ciphertext(c_tx.len());
+        }
+
+        let s_st = server.poll(&mut s_plain).expect("server poll");
+        if s_st.handshake_complete && !replied && s_plain == req_payload {
+            replied = true;
+            server.queue_plaintext(resp_payload);
+            server.queue_close_notify();
+            let _ = server.poll(&mut s_plain).expect("server encrypt");
+        }
+        let s_tx = server.pending_ciphertext().to_vec();
+        if !s_tx.is_empty() {
+            client.feed_ciphertext(&s_tx);
+            server.consume_ciphertext(s_tx.len());
+        }
+        if c_plain == resp_payload {
+            break;
+        }
+    }
+
+    assert!(client.is_handshake_complete());
+    assert!(server.is_handshake_complete());
+    assert_eq!(s_plain, req_payload);
+    assert_eq!(c_plain, resp_payload);
+}
+
+#[cfg(feature = "tls-client")]
+#[test]
+fn webpki_client_config_and_ecdsa_p256_p384_verifiers_work() {
+    use alloc::sync::Arc;
+    use p256::ecdsa::signature::Signer as _;
+    use rustls::SignatureScheme;
+
+    use crate::tls::{MetalTimeProvider, build_tls13_client_config_webpki, metal_crypto_provider};
+
+    fn test_now() -> u64 {
+        1_766_000_000
+    }
+    let cfg = build_tls13_client_config_webpki(Arc::new(MetalTimeProvider::new(test_now)))
+        .expect("build WebPKI TLS 1.3 client config");
+    assert!(Arc::strong_count(&cfg) == 1);
+
+    let provider = metal_crypto_provider();
+    let p256_alg = provider
+        .signature_verification_algorithms
+        .mapping
+        .iter()
+        .find(|(scheme, _)| *scheme == SignatureScheme::ECDSA_NISTP256_SHA256)
+        .expect("P-256 verifier registered")
+        .1[0];
+    let sk = p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).expect("P-256 key");
+    let vk_sec1 = sk.verifying_key().to_encoded_point(false);
+    let msg = b"glommio-metal-net-tls13-ecdsa-verify";
+    let sig: p256::ecdsa::DerSignature = sk.sign(msg);
+    assert!(
+        p256_alg
+            .verify_signature(vk_sec1.as_bytes(), msg, sig.as_bytes())
+            .is_ok()
+    );
+    assert!(
+        p256_alg
+            .verify_signature(vk_sec1.as_bytes(), b"tampered", sig.as_bytes())
+            .is_err()
+    );
+    // Reject invalid SEC1 prefix byte.
+    let mut bad_pk = vk_sec1.as_bytes().to_vec();
+    bad_pk[0] = 0x05;
+    assert!(
+        p256_alg
+            .verify_signature(&bad_pk, msg, sig.as_bytes())
+            .is_err()
+    );
+
+    let p384_alg = provider
+        .signature_verification_algorithms
+        .mapping
+        .iter()
+        .find(|(scheme, _)| *scheme == SignatureScheme::ECDSA_NISTP384_SHA384)
+        .expect("P-384 verifier registered")
+        .1[0];
+    let sk384 = p384::ecdsa::SigningKey::from_slice(&[9u8; 48]).expect("P-384 key");
+    let vk384 = sk384.verifying_key().to_encoded_point(false);
+    let sig384: p384::ecdsa::DerSignature = sk384.sign(msg);
+    assert!(
+        p384_alg
+            .verify_signature(vk384.as_bytes(), msg, sig384.as_bytes())
+            .is_ok()
+    );
+    assert!(
+        p384_alg
+            .verify_signature(vk384.as_bytes(), b"tampered", sig384.as_bytes())
+            .is_err()
+    );
+}
+
+#[cfg(feature = "http-client")]
+#[test]
+fn http_client_url_request_decoder_dns_and_http_date_codecs() {
+    use alloc::{string::String, vec, vec::Vec};
+    use smoltcp::wire::Ipv4Address;
+
+    use crate::http_client::{
+        Http1ResponseDecoder, HttpClientError, MetalWallClock, ParsedUrl, decode_dns_a_response,
+        encode_dns_a_query, encode_http1_request, parse_http_date_unix_secs,
+    };
+
+    // URL parsing preserves S3 dot segments verbatim and detects IPv4 literals.
+    let u1 =
+        ParsedUrl::parse("https://S3.EU-NORTH-1.amazonaws.com:443/b/a/.././k?list-type=2").unwrap();
+    assert!(u1.is_https);
+    assert_eq!(u1.host, "s3.eu-north-1.amazonaws.com");
+    assert_eq!(u1.ipv4, None);
+    assert_eq!(u1.port, 443);
+    assert_eq!(u1.host_header, "s3.eu-north-1.amazonaws.com");
+    assert_eq!(u1.target, "/b/a/.././k?list-type=2");
+
+    let u2 = ParsedUrl::parse("http://169.254.169.254/latest/api/token").unwrap();
+    assert!(!u2.is_https);
+    assert_eq!(u2.ipv4, Some(Ipv4Address::new(169, 254, 169, 254)));
+    assert_eq!(u2.port, 80);
+    assert_eq!(u2.host_header, "169.254.169.254");
+    assert_eq!(u2.target, "/latest/api/token");
+
+    for bad in [
+        "",
+        "ftp://example.com/",
+        "http://user:pass@example.com/",
+        "http://example.com:0/",
+        "http://example.com/a#frag",
+        "http://example.com/\r\n",
+    ] {
+        assert!(ParsedUrl::parse(bad).is_err(), "must reject `{bad}`");
+    }
+
+    // Request encoding rejects CRLF injection and emits Content-Length: 0 for PUT.
+    let wire = encode_http1_request(
+        "PUT",
+        &u2,
+        &[(
+            String::from("x-aws-ec2-metadata-token-ttl-seconds"),
+            String::from("21600"),
+        )],
+        &[],
+    )
+    .unwrap();
+    let wire_str = core::str::from_utf8(&wire).unwrap();
+    assert!(wire_str.starts_with("PUT /latest/api/token HTTP/1.1\r\n"));
+    assert!(wire_str.contains("host: 169.254.169.254\r\n"));
+    assert!(wire_str.contains("content-length: 0\r\n"));
+    assert!(wire_str.contains("connection: close\r\n"));
+
+    assert!(matches!(
+        encode_http1_request(
+            "GET",
+            &u2,
+            &[(String::from("x-bad"), String::from("ok\r\nEvil: 1"))],
+            &[]
+        ),
+        Err(HttpClientError::InvalidRequest(_))
+    ));
+
+    // Streaming chunked decoding with 100 Continue interim response and 1-byte chunks.
+    let raw_chunked = b"HTTP/1.1 100 Continue\r\n\r\n\
+        HTTP/1.1 200 OK\r\n\
+        Transfer-Encoding: chunked\r\n\
+        ETag: \"abc\"\r\n\
+        Date: Sun, 06 Nov 1994 08:49:37 GMT\r\n\
+        \r\n\
+        5;ext=1\r\nhello\r\n\
+        6\r\n world\r\n\
+        0\r\n\
+        X-Trailer: done\r\n\
+        \r\n";
+    let mut dec = Http1ResponseDecoder::new("GET", 64);
+    for b in raw_chunked {
+        let _ = dec.feed(core::slice::from_ref(b)).unwrap();
+    }
+    assert!(dec.is_complete());
+    let resp = dec.into_response().unwrap();
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body, b"hello world");
+    assert_eq!(
+        resp.headers.get("etag").map(String::as_str),
+        Some("\"abc\"")
+    );
+
+    // HEAD response ignores Content-Length body bytes and completes immediately.
+    let mut head_dec = Http1ResponseDecoder::new("HEAD", 10);
+    assert!(
+        head_dec
+            .feed(b"HTTP/1.1 200 OK\r\nContent-Length: 999999\r\nETag: \"h\"\r\n\r\n")
+            .unwrap()
+    );
+    let head_resp = head_dec.into_response().unwrap();
+    assert!(head_resp.body.is_empty());
+    assert_eq!(
+        head_resp.headers.get("content-length").map(String::as_str),
+        Some("999999")
+    );
+
+    // Oversized Content-Length and conflicting Content-Length are rejected.
+    let mut too_big = Http1ResponseDecoder::new("GET", 4);
+    assert!(matches!(
+        too_big.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"),
+        Err(HttpClientError::ResponseTooLarge(_))
+    ));
+    let mut conflict = Http1ResponseDecoder::new("GET", 64);
+    assert!(matches!(
+        conflict.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n"),
+        Err(HttpClientError::MalformedResponse(_))
+    ));
+
+    // HTTP Date IMF-fixdate parsing and MetalClock calibration.
+    assert_eq!(
+        parse_http_date_unix_secs("Sun, 06 Nov 1994 08:49:37 GMT"),
+        Some(784_111_777)
+    );
+    assert_eq!(
+        parse_http_date_unix_secs("Thu, 29 Feb 2024 12:34:56 GMT"),
+        Some(1_709_210_096)
+    );
+    assert_eq!(
+        parse_http_date_unix_secs("Fri, 29 Feb 2023 00:00:00 GMT"),
+        None
+    );
+    let clock = MetalWallClock::from_unix_now_secs(1_700_000_000);
+    assert_eq!(
+        clock.calibrate_from_http_date("Thu, 29 Feb 2024 12:34:56 GMT"),
+        Some(1_709_210_096)
+    );
+    assert!(clock.unix_now_secs() >= 1_709_210_096);
+
+    // DNS A-record query encoding and compressed CNAME + A answer decoding.
+    let tx_id = 0x42A1;
+    let query = encode_dns_a_query("s3.eu-north-1.amazonaws.com", tx_id).unwrap();
+    assert_eq!(&query[0..2], &tx_id.to_be_bytes());
+    assert_eq!(&query[2..6], &[0x01, 0x00, 0x00, 0x01]);
+
+    // Build a synthetic DNS response copying the Question and appending a CNAME
+    // record followed by an A record with a 0xC00C compression pointer.
+    let mut dns_resp: Vec<u8> = query.clone();
+    dns_resp[2] = 0x81; // QR=1, RD=1
+    dns_resp[3] = 0x80; // RA=1, RCODE=0
+    dns_resp[7] = 0x02; // ANCOUNT = 2
+    // Answer 1: CNAME pointing to 0x0C with 2-byte dummy rdata
+    dns_resp.extend_from_slice(&[
+        0xC0, 0x0C, 0x00, 0x05, 0x00, 0x01, 0, 0, 0, 60, 0, 2, 0xC0, 0x0C,
+    ]);
+    // Answer 2: A record -> 52.95.169.10, TTL=45
+    dns_resp.extend_from_slice(&[
+        0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 45, 0, 4, 52, 95, 169, 10,
+    ]);
+    let ans = decode_dns_a_response(&dns_resp, tx_id).unwrap();
+    assert_eq!(ans.ip, Ipv4Address::new(52, 95, 169, 10));
+    assert_eq!(ans.ttl_secs, 45);
+
+    // Reject self-referential compression pointer loops safely.
+    let loop_pkt = vec![
+        0x42, 0xA1, 0x81, 0x80, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x0C, 0x00,
+        0x01, 0x00, 0x01,
+    ];
+    assert!(matches!(
+        decode_dns_a_response(&loop_pkt, tx_id),
+        Err(HttpClientError::DnsFailed(_))
+    ));
+}
+
+#[cfg(feature = "aws-s3")]
+#[test]
+fn end_to_end_no_std_imds_v2_and_s3_client_over_tls13_wire_codec() {
+    use alloc::{collections::BTreeMap, format, rc::Rc, string::String, sync::Arc, vec, vec::Vec};
+    use core::cell::RefCell;
+    use core::time::Duration;
+    use rustls::RootCertStore;
+    use rustls_pki_types::ServerName;
+
+    use cloud_auth_core::{
+        AuthHttpClient, AuthHttpRequest, AuthHttpResponse, AwsAuthConfig, AwsCredentialsClient,
+        HttpMethod as AuthMethod, fetch_imds_v2_path,
+    };
+    use s3_core::{
+        ObjectStore, PutCondition, S3Client, S3CoreConfig, S3HttpClient, S3HttpRequest,
+        S3HttpResponse,
+    };
+
+    use crate::{
+        aws_s3::{MetalAwsTokenRefresher, aws_credentials_to_s3_provider, map_http_client_error},
+        http_client::{Http1ResponseDecoder, MetalWallClock, ParsedUrl, encode_http1_request},
+        tls::{
+            MetalTlsClientSession, MetalTlsSession, build_tls13_client_config_with_roots,
+            build_tls13_server_config, generate_self_signed_ed25519, seed_metal_rng,
+        },
+    };
+
+    seed_metal_rng(b"glommio-metal-net-aws-s3-e2e-test");
+    let clock = MetalWallClock::from_unix_now_secs(1_766_000_000);
+
+    // 1. Verify IMDSv2 credentials + user-data over our HTTP/1.1 wire codec.
+    #[derive(Clone, Debug)]
+    struct LoopbackImdsHttp;
+
+    impl AuthHttpClient for LoopbackImdsHttp {
+        async fn send(&self, req: AuthHttpRequest) -> Result<AuthHttpResponse, String> {
+            let parsed = ParsedUrl::parse(&req.url).map_err(|e| format!("{e}"))?;
+            let method = match req.method {
+                AuthMethod::Get => "GET",
+                AuthMethod::Post => "POST",
+                AuthMethod::Put => "PUT",
+            };
+            let wire_req = encode_http1_request(
+                method,
+                &parsed,
+                &req.headers,
+                req.body.as_deref().unwrap_or(&[]),
+            )
+            .map_err(|e| format!("{e}"))?;
+            let wire_text = core::str::from_utf8(&wire_req).unwrap();
+
+            let raw_resp = if wire_text.starts_with("PUT /latest/api/token ") {
+                String::from("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nimds-tok-1")
+            } else if wire_text.starts_with("GET /latest/meta-data/iam/security-credentials/ ") {
+                assert!(wire_text.contains("x-aws-ec2-metadata-token: imds-tok-1\r\n"));
+                String::from("HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\nmetal-s3-role")
+            } else if wire_text
+                .starts_with("GET /latest/meta-data/iam/security-credentials/metal-s3-role ")
+            {
+                let json = r#"{"Code":"Success","AccessKeyId":"ASIATEST123","SecretAccessKey":"secret-xyz","Token":"sts-tok-1","Expiration":"2026-12-20T00:00:00Z"}"#;
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{json}",
+                    json.len()
+                )
+            } else if wire_text.starts_with("GET /latest/user-data ") {
+                let ud = "seed=10.0.1.10,10.0.1.11\n\n";
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{ud}",
+                    ud.len()
+                )
+            } else {
+                String::from("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+            };
+
+            let mut dec = Http1ResponseDecoder::new(method, req.max_response_bytes);
+            assert!(dec.feed(raw_resp.as_bytes()).map_err(|e| format!("{e}"))?);
+            let resp = dec.into_response().map_err(|e| format!("{e}"))?;
+            Ok(AuthHttpResponse {
+                status: resp.status,
+                body: resp.body,
+            })
+        }
+    }
+
+    let (aws_client, user_data) = futures_lite::future::block_on(async {
+        let client = AwsCredentialsClient::connect_with_clock(
+            AwsAuthConfig::imds_v2(),
+            LoopbackImdsHttp,
+            clock.clone(),
+        )
+        .await
+        .expect("IMDSv2 connect");
+        let ud = fetch_imds_v2_path(
+            &LoopbackImdsHttp,
+            cloud_auth_core::DEFAULT_IMDS_ENDPOINT,
+            "/latest/user-data",
+            Duration::from_secs(2),
+            4096,
+        )
+        .await
+        .expect("IMDSv2 user-data");
+        (client, ud)
+    });
+    assert_eq!(user_data, b"seed=10.0.1.10,10.0.1.11\n\n");
+
+    // 2. Drive S3Client over a real TLS 1.3 encrypted pipe (MetalTlsClientSession <-> MetalTlsSession)!
+    let (cert, key) = generate_self_signed_ed25519("s3.eu-north-1.local", &[[127, 0, 0, 1]]);
+    let time_provider = Arc::new(clock.clone());
+    let server_cfg = build_tls13_server_config(
+        vec![cert.clone()],
+        key,
+        Arc::clone(&time_provider) as Arc<dyn rustls::time_provider::TimeProvider>,
+    )
+    .expect("S3 mock TLS server cfg");
+    let mut roots = RootCertStore::empty();
+    roots.add(cert).expect("add mock S3 root");
+    let client_cfg =
+        build_tls13_client_config_with_roots(roots, time_provider).expect("client cfg");
+
+    #[derive(Clone, Debug)]
+    struct TlsLoopbackS3Http {
+        server_cfg: Arc<rustls::ServerConfig>,
+        client_cfg: Arc<rustls::ClientConfig>,
+        objects: Rc<RefCell<BTreeMap<String, Vec<u8>>>>,
+    }
+
+    impl S3HttpClient for TlsLoopbackS3Http {
+        async fn send(
+            &self,
+            req: S3HttpRequest,
+        ) -> Result<S3HttpResponse, s3_core::ObjectStoreError> {
+            let parsed = ParsedUrl::parse(&req.url).map_err(map_http_client_error)?;
+            assert!(parsed.is_https);
+            let wire_req =
+                encode_http1_request(req.method.as_str(), &parsed, &req.headers, &req.body)
+                    .map_err(map_http_client_error)?;
+
+            let mut server = MetalTlsSession::new(Arc::clone(&self.server_cfg)).unwrap();
+            let mut client = MetalTlsClientSession::new(
+                Arc::clone(&self.client_cfg),
+                ServerName::try_from(parsed.host.clone()).unwrap(),
+            )
+            .unwrap();
+            client.queue_plaintext(&wire_req);
+
+            let mut s_plain = Vec::new();
+            let mut c_plain = Vec::new();
+            let mut dec = Http1ResponseDecoder::new(req.method.as_str(), req.max_response_bytes);
+            let mut server_replied = false;
+
+            for _ in 0..128 {
+                let _ = client.poll(&mut c_plain).unwrap();
+                if !c_plain.is_empty() {
+                    let done = dec.feed(&c_plain).map_err(map_http_client_error)?;
+                    c_plain.clear();
+                    if done {
+                        let resp = dec.into_response().map_err(map_http_client_error)?;
+                        return Ok(S3HttpResponse {
+                            status: resp.status,
+                            headers: resp.headers,
+                            body: resp.body,
+                        });
+                    }
+                }
+                let c_tx = client.pending_ciphertext().to_vec();
+                if !c_tx.is_empty() {
+                    server.feed_ciphertext(&c_tx);
+                    client.consume_ciphertext(c_tx.len());
+                }
+
+                let s_st = server.poll(&mut s_plain).unwrap();
+                if s_st.handshake_complete && !server_replied && s_plain.len() == wire_req.len() {
+                    server_replied = true;
+                    let hdr_end = s_plain
+                        .windows(4)
+                        .position(|w| w == b"\r\n\r\n")
+                        .expect("request headers");
+                    let head = core::str::from_utf8(&s_plain[..hdr_end]).unwrap();
+                    let body = &s_plain[hdr_end + 4..];
+                    assert!(
+                        head.contains("authorization: AWS4-HMAC-SHA256 Credential=ASIATEST123/")
+                    );
+                    assert!(head.contains("x-amz-security-token: sts-tok-1\r\n"));
+
+                    let req_line = head.split("\r\n").next().unwrap();
+                    let mut parts = req_line.split_whitespace();
+                    let m = parts.next().unwrap();
+                    let target = parts.next().unwrap();
+                    let resp_bytes = match m {
+                        "PUT" => {
+                            self.objects
+                                .borrow_mut()
+                                .insert(String::from(target), body.to_vec());
+                            b"HTTP/1.1 200 OK\r\nETag: \"snap-etag-1\"\r\nContent-Length: 0\r\n\r\n"
+                                .to_vec()
+                        }
+                        "GET" => {
+                            let data = self.objects.borrow().get(target).cloned().unwrap();
+                            let mut out = format!(
+                                "HTTP/1.1 200 OK\r\nETag: \"snap-etag-1\"\r\nContent-Length: {}\r\n\r\n",
+                                data.len()
+                            )
+                            .into_bytes();
+                            out.extend_from_slice(&data);
+                            out
+                        }
+                        "HEAD" => {
+                            let len = self.objects.borrow().get(target).map(Vec::len).unwrap();
+                            format!(
+                                "HTTP/1.1 200 OK\r\nETag: \"snap-etag-1\"\r\nContent-Length: {len}\r\n\r\n"
+                            )
+                            .into_bytes()
+                        }
+                        _ => {
+                            b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n".to_vec()
+                        }
+                    };
+                    server.queue_plaintext(&resp_bytes);
+                    server.queue_close_notify();
+                    let _ = server.poll(&mut s_plain).unwrap();
+                }
+
+                let s_tx = server.pending_ciphertext().to_vec();
+                if !s_tx.is_empty() {
+                    client.feed_ciphertext(&s_tx);
+                    server.consume_ciphertext(s_tx.len());
+                }
+            }
+
+            panic!("TLS 1.3 S3 loopback did not complete");
+        }
+    }
+
+    let s3_http = TlsLoopbackS3Http {
+        server_cfg,
+        client_cfg,
+        objects: Rc::new(RefCell::new(BTreeMap::new())),
+    };
+    let s3_cfg = S3CoreConfig::with_provider(
+        "https://s3.eu-north-1.local",
+        "cluster-snaps",
+        aws_credentials_to_s3_provider(&aws_client),
+    )
+    .with_region("eu-north-1");
+    let s3 = S3Client::with_refresher(
+        s3_cfg,
+        s3_http,
+        clock,
+        MetalAwsTokenRefresher::new(aws_client),
+    )
+    .expect("build S3Client");
+
+    futures_lite::future::block_on(async {
+        let meta = s3
+            .put(
+                "raft/shard-0/snap-0001.bin",
+                b"snapshot-payload-v1".to_vec(),
+                PutCondition::IfNotExists,
+            )
+            .await
+            .expect("S3 PUT over TLS 1.3");
+        assert_eq!(meta.etag, "snap-etag-1");
+        assert_eq!(meta.size, 19);
+
+        let head = s3
+            .head("raft/shard-0/snap-0001.bin")
+            .await
+            .expect("S3 HEAD over TLS 1.3");
+        assert_eq!(head.size, 19);
+        assert_eq!(head.etag, "snap-etag-1");
+
+        let got = s3
+            .get("raft/shard-0/snap-0001.bin")
+            .await
+            .expect("S3 GET over TLS 1.3");
+        assert_eq!(got.bytes, b"snapshot-payload-v1");
+        assert_eq!(got.etag, "snap-etag-1");
+    });
+}

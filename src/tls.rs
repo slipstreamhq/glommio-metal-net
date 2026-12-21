@@ -30,9 +30,10 @@ use core::{
 
 use ed25519_dalek::{Signer as _, VerifyingKey};
 use rustls::{
-    CipherSuite, ConnectionTrafficSecrets, ContentType, Error, NamedGroup, PeerMisbehaved,
-    ProtocolVersion, ServerConfig, SignatureAlgorithm, SignatureScheme, SupportedCipherSuite,
-    Tls13CipherSuite,
+    CipherSuite, ClientConfig, ConnectionTrafficSecrets, ContentType, Error, NamedGroup,
+    PeerMisbehaved, ProtocolVersion, RootCertStore, ServerConfig, SignatureAlgorithm,
+    SignatureScheme, SupportedCipherSuite, Tls13CipherSuite,
+    client::UnbufferedClientConnection,
     crypto::{
         ActiveKeyExchange, CipherSuiteCommon, CryptoProvider, GetRandomFailed, KeyProvider,
         SecureRandom, SharedSecret, SupportedKxGroup, WebPkiSupportedAlgorithms,
@@ -54,7 +55,7 @@ use rustls::{
 };
 use rustls_pki_types::{
     AlgorithmIdentifier, CertificateDer, InvalidSignature, PrivateKeyDer, PrivatePkcs8KeyDer,
-    SignatureVerificationAlgorithm, SubjectPublicKeyInfoDer, UnixTime, alg_id,
+    ServerName, SignatureVerificationAlgorithm, SubjectPublicKeyInfoDer, UnixTime, alg_id,
 };
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zeroize::Zeroize as _;
@@ -501,10 +502,208 @@ impl SignatureVerificationAlgorithm for Ed25519VerifyAlg {
     }
 }
 
+#[cfg(not(feature = "tls-client"))]
 static SUPPORTED_VERIFY_ALGS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
     all: &[&Ed25519VerifyAlg],
     mapping: &[(SignatureScheme::ED25519, &[&Ed25519VerifyAlg])],
 };
+
+#[cfg(feature = "tls-client")]
+mod client_verify {
+    use p256::ecdsa::{
+        DerSignature as P256DerSignature, VerifyingKey as P256VerifyingKey,
+        signature::Verifier as _,
+    };
+    use p384::ecdsa::{DerSignature as P384DerSignature, VerifyingKey as P384VerifyingKey};
+    use rsa::{
+        RsaPublicKey, pkcs1::DecodeRsaPublicKey as _, pkcs1v15, pss, traits::PublicKeyParts as _,
+    };
+    use rustls::{SignatureScheme, crypto::WebPkiSupportedAlgorithms};
+    use rustls_pki_types::{
+        AlgorithmIdentifier, InvalidSignature, SignatureVerificationAlgorithm, alg_id,
+    };
+    use sha2::{Sha256, Sha384, Sha512};
+
+    use super::Ed25519VerifyAlg;
+
+    const MIN_RSA_MODULUS_BYTES: usize = 2048 / 8;
+    const MAX_RSA_MODULUS_BYTES: usize = 8192 / 8;
+
+    fn parse_rsa_public_key(public_key: &[u8]) -> Result<RsaPublicKey, InvalidSignature> {
+        let key = RsaPublicKey::from_pkcs1_der(public_key).map_err(|_| InvalidSignature)?;
+        let size = key.size();
+        if !(MIN_RSA_MODULUS_BYTES..=MAX_RSA_MODULUS_BYTES).contains(&size) {
+            return Err(InvalidSignature);
+        }
+        Ok(key)
+    }
+
+    #[derive(Debug)]
+    struct EcdsaP256Sha256VerifyAlg;
+
+    impl SignatureVerificationAlgorithm for EcdsaP256Sha256VerifyAlg {
+        fn verify_signature(
+            &self,
+            public_key: &[u8],
+            message: &[u8],
+            signature: &[u8],
+        ) -> Result<(), InvalidSignature> {
+            if !matches!(public_key.first(), Some(0x02..=0x04)) {
+                return Err(InvalidSignature);
+            }
+            let vk = P256VerifyingKey::from_sec1_bytes(public_key).map_err(|_| InvalidSignature)?;
+            let sig = P256DerSignature::from_bytes(signature).map_err(|_| InvalidSignature)?;
+            vk.verify(message, &sig).map_err(|_| InvalidSignature)
+        }
+
+        fn public_key_alg_id(&self) -> AlgorithmIdentifier {
+            alg_id::ECDSA_P256
+        }
+
+        fn signature_alg_id(&self) -> AlgorithmIdentifier {
+            alg_id::ECDSA_SHA256
+        }
+    }
+
+    #[derive(Debug)]
+    struct EcdsaP384Sha384VerifyAlg;
+
+    impl SignatureVerificationAlgorithm for EcdsaP384Sha384VerifyAlg {
+        fn verify_signature(
+            &self,
+            public_key: &[u8],
+            message: &[u8],
+            signature: &[u8],
+        ) -> Result<(), InvalidSignature> {
+            if !matches!(public_key.first(), Some(0x02..=0x04)) {
+                return Err(InvalidSignature);
+            }
+            let vk = P384VerifyingKey::from_sec1_bytes(public_key).map_err(|_| InvalidSignature)?;
+            let sig = P384DerSignature::from_bytes(signature).map_err(|_| InvalidSignature)?;
+            vk.verify(message, &sig).map_err(|_| InvalidSignature)
+        }
+
+        fn public_key_alg_id(&self) -> AlgorithmIdentifier {
+            alg_id::ECDSA_P384
+        }
+
+        fn signature_alg_id(&self) -> AlgorithmIdentifier {
+            alg_id::ECDSA_SHA384
+        }
+    }
+
+    macro_rules! define_rsa_pkcs1_verify {
+        ($name:ident, $digest:ty, $sig_alg_id:expr) => {
+            #[derive(Debug)]
+            struct $name;
+
+            impl SignatureVerificationAlgorithm for $name {
+                fn verify_signature(
+                    &self,
+                    public_key: &[u8],
+                    message: &[u8],
+                    signature: &[u8],
+                ) -> Result<(), InvalidSignature> {
+                    let key = parse_rsa_public_key(public_key)?;
+                    let vk = pkcs1v15::VerifyingKey::<$digest>::new(key);
+                    let sig =
+                        pkcs1v15::Signature::try_from(signature).map_err(|_| InvalidSignature)?;
+                    vk.verify(message, &sig).map_err(|_| InvalidSignature)
+                }
+
+                fn public_key_alg_id(&self) -> AlgorithmIdentifier {
+                    alg_id::RSA_ENCRYPTION
+                }
+
+                fn signature_alg_id(&self) -> AlgorithmIdentifier {
+                    $sig_alg_id
+                }
+            }
+        };
+    }
+
+    macro_rules! define_rsa_pss_verify {
+        ($name:ident, $digest:ty, $sig_alg_id:expr) => {
+            #[derive(Debug)]
+            struct $name;
+
+            impl SignatureVerificationAlgorithm for $name {
+                fn verify_signature(
+                    &self,
+                    public_key: &[u8],
+                    message: &[u8],
+                    signature: &[u8],
+                ) -> Result<(), InvalidSignature> {
+                    let key = parse_rsa_public_key(public_key)?;
+                    let vk = pss::VerifyingKey::<$digest>::new(key);
+                    let sig = pss::Signature::try_from(signature).map_err(|_| InvalidSignature)?;
+                    vk.verify(message, &sig).map_err(|_| InvalidSignature)
+                }
+
+                fn public_key_alg_id(&self) -> AlgorithmIdentifier {
+                    alg_id::RSA_ENCRYPTION
+                }
+
+                fn signature_alg_id(&self) -> AlgorithmIdentifier {
+                    $sig_alg_id
+                }
+            }
+        };
+    }
+
+    define_rsa_pkcs1_verify!(RsaPkcs1Sha256VerifyAlg, Sha256, alg_id::RSA_PKCS1_SHA256);
+    define_rsa_pkcs1_verify!(RsaPkcs1Sha384VerifyAlg, Sha384, alg_id::RSA_PKCS1_SHA384);
+    define_rsa_pkcs1_verify!(RsaPkcs1Sha512VerifyAlg, Sha512, alg_id::RSA_PKCS1_SHA512);
+
+    define_rsa_pss_verify!(RsaPssSha256VerifyAlg, Sha256, alg_id::RSA_PSS_SHA256);
+    define_rsa_pss_verify!(RsaPssSha384VerifyAlg, Sha384, alg_id::RSA_PSS_SHA384);
+    define_rsa_pss_verify!(RsaPssSha512VerifyAlg, Sha512, alg_id::RSA_PSS_SHA512);
+
+    pub(super) static SUPPORTED_CLIENT_VERIFY_ALGS: WebPkiSupportedAlgorithms =
+        WebPkiSupportedAlgorithms {
+            all: &[
+                &Ed25519VerifyAlg,
+                &EcdsaP256Sha256VerifyAlg,
+                &EcdsaP384Sha384VerifyAlg,
+                &RsaPssSha256VerifyAlg,
+                &RsaPssSha384VerifyAlg,
+                &RsaPssSha512VerifyAlg,
+                &RsaPkcs1Sha256VerifyAlg,
+                &RsaPkcs1Sha384VerifyAlg,
+                &RsaPkcs1Sha512VerifyAlg,
+            ],
+            mapping: &[
+                (SignatureScheme::ED25519, &[&Ed25519VerifyAlg]),
+                (
+                    SignatureScheme::ECDSA_NISTP256_SHA256,
+                    &[&EcdsaP256Sha256VerifyAlg],
+                ),
+                (
+                    SignatureScheme::ECDSA_NISTP384_SHA384,
+                    &[&EcdsaP384Sha384VerifyAlg],
+                ),
+                (SignatureScheme::RSA_PSS_SHA256, &[&RsaPssSha256VerifyAlg]),
+                (SignatureScheme::RSA_PSS_SHA384, &[&RsaPssSha384VerifyAlg]),
+                (SignatureScheme::RSA_PSS_SHA512, &[&RsaPssSha512VerifyAlg]),
+                (
+                    SignatureScheme::RSA_PKCS1_SHA256,
+                    &[&RsaPkcs1Sha256VerifyAlg],
+                ),
+                (
+                    SignatureScheme::RSA_PKCS1_SHA384,
+                    &[&RsaPkcs1Sha384VerifyAlg],
+                ),
+                (
+                    SignatureScheme::RSA_PKCS1_SHA512,
+                    &[&RsaPkcs1Sha512VerifyAlg],
+                ),
+            ],
+        };
+}
+
+#[cfg(feature = "tls-client")]
+static SUPPORTED_VERIFY_ALGS: WebPkiSupportedAlgorithms =
+    client_verify::SUPPORTED_CLIENT_VERIFY_ALGS;
 
 struct Ed25519SigningKey {
     key: ed25519_dalek::SigningKey,
@@ -858,6 +1057,34 @@ pub fn build_tls13_server_config(
     Ok(Arc::new(cfg))
 }
 
+/// Builds a `#![no_std]` TLS 1.3 [`ClientConfig`] verifying server certificates
+/// against `roots` using [`metal_crypto_provider`] and `time_provider`.
+pub fn build_tls13_client_config_with_roots(
+    roots: RootCertStore,
+    time_provider: Arc<dyn TimeProvider>,
+) -> Result<Arc<ClientConfig>, Error> {
+    let cfg = ClientConfig::builder_with_details(Arc::new(metal_crypto_provider()), time_provider)
+        .with_protocol_versions(&[&TLS13])?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(cfg))
+}
+
+/// Builds a `#![no_std]` TLS 1.3 [`ClientConfig`] verifying public HTTPS server
+/// certificates (including AWS S3 and OIDC endpoints) against Mozilla's
+/// compiled-in WebPKI roots ([`webpki_roots::TLS_SERVER_ROOTS`]) with pure-Rust
+/// RSA (2048..=8192-bit PKCS#1/PSS), ECDSA (P-256/P-384), and Ed25519
+/// verification.
+#[cfg(feature = "tls-client")]
+pub fn build_tls13_client_config_webpki(
+    time_provider: Arc<dyn TimeProvider>,
+) -> Result<Arc<ClientConfig>, Error> {
+    let roots = RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    build_tls13_client_config_with_roots(roots, time_provider)
+}
+
 /// Progress flags returned by [`MetalTlsSession::poll`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TlsPollStatus {
@@ -1069,6 +1296,281 @@ impl MetalTlsSession {
                         let chunk_len = remaining.len().min(MAX_TLS_RECORD_PLAINTEXT);
                         let chunk = &remaining[..chunk_len];
                         // TLS 1.3 ciphertext record = 5B header + payload + 1B type + 16B tag.
+                        let base = self.tls_tx.len();
+                        let initial = chunk_len + 22;
+                        self.tls_tx.resize(base + initial, 0);
+                        match wt.encrypt(chunk, &mut self.tls_tx[base..]) {
+                            Ok(n) => {
+                                self.tls_tx.truncate(base + n);
+                                self.plain_tx_off += chunk_len;
+                            }
+                            Err(EncryptError::InsufficientSize(InsufficientSizeError {
+                                required_size,
+                            })) => {
+                                self.tls_tx.resize(base + required_size, 0);
+                                match wt.encrypt(chunk, &mut self.tls_tx[base..]) {
+                                    Ok(n) => {
+                                        self.tls_tx.truncate(base + n);
+                                        self.plain_tx_off += chunk_len;
+                                    }
+                                    Err(_) => {
+                                        self.tls_tx.truncate(base);
+                                        return Err(Error::EncryptError);
+                                    }
+                                }
+                            }
+                            Err(EncryptError::EncryptExhausted) => {
+                                self.tls_tx.truncate(base);
+                                return Err(Error::EncryptError);
+                            }
+                        }
+                    }
+                    if self.plain_tx_off >= self.plain_tx.len() && !self.plain_tx.is_empty() {
+                        self.plain_tx.clear();
+                        self.plain_tx_off = 0;
+                    }
+                    if self.close_notify_requested
+                        && !self.close_notify_sent
+                        && self.plain_tx_off >= self.plain_tx.len()
+                    {
+                        let base = self.tls_tx.len();
+                        self.tls_tx.resize(base + 64, 0);
+                        match wt.queue_close_notify(&mut self.tls_tx[base..]) {
+                            Ok(n) => {
+                                self.tls_tx.truncate(base + n);
+                                self.close_notify_sent = true;
+                            }
+                            Err(EncryptError::InsufficientSize(InsufficientSizeError {
+                                required_size,
+                            })) => {
+                                self.tls_tx.resize(base + required_size, 0);
+                                if let Ok(n) = wt.queue_close_notify(&mut self.tls_tx[base..]) {
+                                    self.tls_tx.truncate(base + n);
+                                    self.close_notify_sent = true;
+                                } else {
+                                    self.tls_tx.truncate(base);
+                                }
+                            }
+                            Err(EncryptError::EncryptExhausted) => {
+                                self.tls_tx.truncate(base);
+                            }
+                        }
+                    }
+                }
+                ConnectionState::PeerClosed => {
+                    self.peer_closed = true;
+                    keep_going = true;
+                }
+                ConnectionState::Closed => {
+                    self.peer_closed = true;
+                    self.closed = true;
+                }
+                _ => {}
+            }
+
+            if total_discard > 0 {
+                let d = total_discard.min(self.tls_rx.len());
+                self.tls_rx.drain(..d);
+                if !self.tls_rx.is_empty() {
+                    keep_going = true;
+                }
+            }
+
+            if !keep_going {
+                break;
+            }
+        }
+
+        Ok(TlsPollStatus {
+            handshake_complete: self.handshake_complete,
+            peer_closed: self.peer_closed,
+            closed: self.closed,
+            has_tls_tx: !self.pending_ciphertext().is_empty(),
+        })
+    }
+}
+
+/// Non-blocking, byte-oriented TLS 1.3 client session wrapping
+/// [`UnbufferedClientConnection`] for outbound HTTPS connections over `smoltcp`
+/// TCP sockets.
+pub struct MetalTlsClientSession {
+    conn: UnbufferedClientConnection,
+    tls_rx: Vec<u8>,
+    tls_tx: Vec<u8>,
+    tls_tx_off: usize,
+    plain_tx: Vec<u8>,
+    plain_tx_off: usize,
+    handshake_complete: bool,
+    peer_closed: bool,
+    closed: bool,
+    close_notify_requested: bool,
+    close_notify_sent: bool,
+}
+
+impl fmt::Debug for MetalTlsClientSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MetalTlsClientSession")
+            .field("handshake_complete", &self.handshake_complete)
+            .field("peer_closed", &self.peer_closed)
+            .field("closed", &self.closed)
+            .field("tls_rx_len", &self.tls_rx.len())
+            .field(
+                "tls_tx_pending",
+                &self.tls_tx.len().saturating_sub(self.tls_tx_off),
+            )
+            .field(
+                "plain_tx_pending",
+                &self.plain_tx.len().saturating_sub(self.plain_tx_off),
+            )
+            .finish()
+    }
+}
+
+impl MetalTlsClientSession {
+    /// Starts a new client-side TLS 1.3 session targeting `server_name`.
+    pub fn new(config: Arc<ClientConfig>, server_name: ServerName<'static>) -> Result<Self, Error> {
+        let conn = UnbufferedClientConnection::new(config, server_name)?;
+        Ok(Self {
+            conn,
+            tls_rx: Vec::with_capacity(4096),
+            tls_tx: Vec::with_capacity(4096),
+            tls_tx_off: 0,
+            plain_tx: Vec::new(),
+            plain_tx_off: 0,
+            handshake_complete: false,
+            peer_closed: false,
+            closed: false,
+            close_notify_requested: false,
+            close_notify_sent: false,
+        })
+    }
+
+    /// Returns `true` if the TLS 1.3 handshake has completed.
+    #[inline]
+    pub const fn is_handshake_complete(&self) -> bool {
+        self.handshake_complete
+    }
+
+    /// Returns remaining inbound ciphertext capacity before backpressuring the TCP socket.
+    #[inline]
+    pub fn rx_capacity_remaining(&self) -> usize {
+        MAX_TLS_RX_BYTES.saturating_sub(self.tls_rx.len())
+    }
+
+    /// Appends encrypted bytes read from the underlying TCP socket.
+    pub fn feed_ciphertext(&mut self, bytes: &[u8]) {
+        let cap = self.rx_capacity_remaining();
+        let n = bytes.len().min(cap);
+        if n > 0 {
+            self.tls_rx.extend_from_slice(&bytes[..n]);
+        }
+    }
+
+    /// Queues plaintext application bytes to be encrypted into TLS 1.3 records.
+    pub fn queue_plaintext(&mut self, bytes: &[u8]) {
+        if !bytes.is_empty() {
+            self.plain_tx.extend_from_slice(bytes);
+        }
+    }
+
+    /// Requests a TLS `close_notify` alert once all queued plaintext has been encrypted.
+    pub fn queue_close_notify(&mut self) {
+        self.close_notify_requested = true;
+    }
+
+    /// Returns encrypted bytes ready to transmit onto the underlying TCP socket.
+    #[inline]
+    pub fn pending_ciphertext(&self) -> &[u8] {
+        &self.tls_tx[self.tls_tx_off..]
+    }
+
+    /// Advances the outbound ciphertext cursor by `n` bytes after a TCP write.
+    pub fn consume_ciphertext(&mut self, n: usize) {
+        self.tls_tx_off = self.tls_tx_off.saturating_add(n).min(self.tls_tx.len());
+        if self.tls_tx_off >= self.tls_tx.len() {
+            self.tls_tx.clear();
+            self.tls_tx_off = 0;
+        }
+    }
+
+    /// Returns `true` if no plaintext or ciphertext remains queued for transmission.
+    #[inline]
+    pub fn tx_flushed(&self) -> bool {
+        self.plain_tx_off >= self.plain_tx.len() && self.tls_tx_off >= self.tls_tx.len()
+    }
+
+    /// Advances the client TLS 1.3 state machine, appending decrypted server
+    /// application bytes to `plain_rx_out` and staging outbound handshake or
+    /// application ciphertext into [`Self::pending_ciphertext`].
+    pub fn poll(&mut self, plain_rx_out: &mut Vec<u8>) -> Result<TlsPollStatus, Error> {
+        for _ in 0..MAX_POLL_STEPS {
+            let status = self.conn.process_tls_records(&mut self.tls_rx);
+            let mut total_discard = status.discard;
+            let state = match status.state {
+                Ok(s) => s,
+                Err(e) => {
+                    if total_discard > 0 {
+                        let d = total_discard.min(self.tls_rx.len());
+                        self.tls_rx.drain(..d);
+                    }
+                    return Err(e);
+                }
+            };
+
+            let mut keep_going = false;
+
+            match state {
+                ConnectionState::ReadTraffic(mut rt) => {
+                    self.handshake_complete = true;
+                    while let Some(rec) = rt.next_record() {
+                        match rec {
+                            Ok(app) => {
+                                total_discard = total_discard.saturating_add(app.discard);
+                                plain_rx_out.extend_from_slice(app.payload);
+                            }
+                            Err(e) => {
+                                if total_discard > 0 {
+                                    let d = total_discard.min(self.tls_rx.len());
+                                    self.tls_rx.drain(..d);
+                                }
+                                return Err(e);
+                            }
+                        }
+                    }
+                    keep_going = true;
+                }
+                ConnectionState::EncodeTlsData(mut enc) => {
+                    let base = self.tls_tx.len();
+                    self.tls_tx.resize(base + 2048, 0);
+                    match enc.encode(&mut self.tls_tx[base..]) {
+                        Ok(n) => self.tls_tx.truncate(base + n),
+                        Err(EncodeError::InsufficientSize(InsufficientSizeError {
+                            required_size,
+                        })) => {
+                            self.tls_tx.resize(base + required_size, 0);
+                            if let Ok(n) = enc.encode(&mut self.tls_tx[base..]) {
+                                self.tls_tx.truncate(base + n);
+                            } else {
+                                self.tls_tx.truncate(base);
+                            }
+                        }
+                        Err(EncodeError::AlreadyEncoded) => self.tls_tx.truncate(base),
+                    }
+                    keep_going = true;
+                }
+                ConnectionState::TransmitTlsData(tx) => {
+                    tx.done();
+                    keep_going = true;
+                }
+                ConnectionState::BlockedHandshake => {}
+                ConnectionState::WriteTraffic(mut wt) => {
+                    self.handshake_complete = true;
+                    while self.plain_tx_off < self.plain_tx.len()
+                        && self.tls_tx.len().saturating_sub(self.tls_tx_off) < MAX_TLS_TX_BYTES
+                    {
+                        let remaining = &self.plain_tx[self.plain_tx_off..];
+                        let chunk_len = remaining.len().min(MAX_TLS_RECORD_PLAINTEXT);
+                        let chunk = &remaining[..chunk_len];
                         let base = self.tls_tx.len();
                         let initial = chunk_len + 22;
                         self.tls_tx.resize(base + initial, 0);

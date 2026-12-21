@@ -30,17 +30,34 @@ tls = [
 quic = ["tls", "metal-net", "dep:quic-core"]
 http = ["metal-net", "tls", "dep:bytes", "dep:ws-core"]
 h3   = ["quic"]
+tls-client = [
+    "tls",
+    "dep:p256",
+    "dep:p384",
+    "dep:rsa",
+    "dep:sha2",
+    "dep:webpki-roots",
+]
+http-client = ["metal-net", "tls-client"]
+aws-s3 = ["http-client", "dep:cloud-auth-core", "dep:s3-core"]
 
 [dependencies]
 bytes = { version = "1", default-features = false, optional = true }
+cloud-auth-core = { git = "https://github.com/slipstreamhq/cloud-auth.git", rev = "3e08541", default-features = false, optional = true }
 ed25519-dalek = { version = "2", default-features = false, features = ["zeroize"], optional = true }
 glommio-metal-drivers = { git = "https://github.com/slipstreamhq/glommio-metal-drivers.git", rev = "a5e47e5", default-features = false }
 glommio-metal-hal = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "c2acd21", default-features = false, features = ["alloc"] }
 glommio-metal-runtime = { git = "https://github.com/slipstreamhq/glommio-metal-runtime.git", rev = "08f5082", default-features = false, optional = true }
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "sha256"], optional = true }
+p384 = { version = "0.13", default-features = false, features = ["ecdsa", "sha384"], optional = true }
 quic-core = { git = "https://github.com/slipstreamhq/quic-core.git", rev = "feb76d0", default-features = false, features = ["h3"], optional = true }
+rsa = { version = "0.9", default-features = false, features = ["sha2", "u64_digit"], optional = true }
 rustls = { version = "0.23", default-features = false, optional = true }
 rustls-pki-types = { version = "1.12", default-features = false, features = ["alloc"], optional = true }
+s3-core = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "12a4cae", default-features = false, optional = true }
+sha2 = { version = "0.10", default-features = false, features = ["oid"], optional = true }
 smoltcp = { version = "0.12", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "socket-tcp", "socket-udp"], optional = true }
+webpki-roots = { version = "1", optional = true }
 ws-core = { git = "https://github.com/slipstreamhq/ws-core.git", rev = "9cfef1b", default-features = false, optional = true }
 x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "zeroize"], optional = true }
 zeroize = { version = "1.8", default-features = false, optional = true }
@@ -48,4 +65,5 @@ zeroize = { version = "1.8", default-features = false, optional = true }
 [dev-dependencies]
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+futures-lite = "2"
 sha2 = { version = "0.10", default-features = false, features = ["force-soft"] }

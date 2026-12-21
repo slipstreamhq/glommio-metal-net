@@ -12,10 +12,14 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+#[cfg(feature = "aws-s3")]
+pub mod aws_s3;
 #[cfg(feature = "tls")]
 pub mod crypto_hw;
 #[cfg(feature = "h3")]
 pub mod h3_server;
+#[cfg(feature = "http-client")]
+pub mod http_client;
 #[cfg(feature = "http")]
 pub mod http_server;
 #[cfg(feature = "smoltcp")]
@@ -29,6 +33,11 @@ mod tests;
 #[cfg(feature = "tls")]
 pub mod tls;
 
+#[cfg(feature = "aws-s3")]
+pub use crate::aws_s3::{
+    MetalAwsTokenRefresher, aws_credentials_to_s3_provider, calibrate_clock_from_response_date,
+    map_http_client_error,
+};
 #[cfg(feature = "tls")]
 pub use crate::crypto_hw::{
     HwAes128Ecb, HwAes128Gcm, HwChaCha20Hp, HwChaCha20Poly1305, HwHmacSha256, HwSha256,
@@ -36,6 +45,14 @@ pub use crate::crypto_hw::{
 };
 #[cfg(feature = "h3")]
 pub use crate::h3_server::{H3Request, H3Responder, MetalH3Server};
+#[cfg(feature = "http-client")]
+pub use crate::http_client::{
+    AWS_VPC_LINK_LOCAL_DNS, DEFAULT_HTTP_CLIENT_TCP_RX_BYTES, DEFAULT_HTTP_CLIENT_TCP_TX_BYTES,
+    DnsAnswer, Http1ResponseDecoder, HttpClientError, MAX_HTTP_RESPONSE_HEADER_BYTES,
+    MetalHttpClient, MetalHttpClientConfig, MetalHttpRequest, MetalHttpResponse, MetalWallClock,
+    ParsedUrl, decode_dns_a_response, encode_dns_a_query, encode_http1_request,
+    parse_http_date_unix_secs,
+};
 #[cfg(feature = "http")]
 pub use crate::http_server::{
     HttpPollOutcome, HttpRequest, HttpResponder, HttpServerConfig, MetalHttpWsServer, WsReply,
@@ -54,15 +71,20 @@ pub use crate::net_stack::{
 };
 #[cfg(feature = "quic")]
 pub use crate::quic_net::{MetalQuicBindError, MetalQuicCryptoProvider, MetalQuicEndpoint};
+#[cfg(feature = "tls-client")]
+pub use crate::tls::build_tls13_client_config_webpki;
 #[cfg(feature = "tls")]
 pub use crate::tls::{
-    MetalTimeProvider, MetalTlsSession, TLS13_AES_128_GCM_SHA256, TLS13_CHACHA20_POLY1305_SHA256,
-    TlsPollStatus, build_tls13_server_config, fill_metal_random, generate_self_signed_ed25519,
+    MetalTimeProvider, MetalTlsClientSession, MetalTlsSession, TLS13_AES_128_GCM_SHA256,
+    TLS13_CHACHA20_POLY1305_SHA256, TlsPollStatus, build_tls13_client_config_with_roots,
+    build_tls13_server_config, fill_metal_random, generate_self_signed_ed25519,
     metal_crypto_provider, seed_metal_rng,
 };
 
 #[cfg(feature = "http")]
 pub use bytes;
+#[cfg(feature = "aws-s3")]
+pub use cloud_auth_core;
 pub use glommio_metal_drivers;
 pub use glommio_metal_hal;
 #[cfg(feature = "metal-net")]
@@ -73,7 +95,11 @@ pub use quic_core;
 pub use rustls;
 #[cfg(feature = "tls")]
 pub use rustls_pki_types;
+#[cfg(feature = "aws-s3")]
+pub use s3_core;
 #[cfg(feature = "smoltcp")]
 pub use smoltcp;
+#[cfg(feature = "tls-client")]
+pub use webpki_roots;
 #[cfg(feature = "http")]
 pub use ws_core;
