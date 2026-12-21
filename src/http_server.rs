@@ -137,9 +137,21 @@ pub struct HttpRequest<'a> {
     pub ws_clients: usize,
 }
 
+/// Generation-checked handle identifying an HTTP connection awaiting an
+/// asynchronous response (for example cross-node VPC request forwarding or
+/// async S3 reads), created by [`HttpResponder::defer`] and completed by
+/// [`MetalHttpWsServer::complete_deferred`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HttpDeferredToken {
+    slot_index: usize,
+    generation: u64,
+    keep_alive: bool,
+}
+
 /// Zero-allocation response builder passed to the [`MetalHttpWsServer::poll`]
 /// HTTP callback.
 pub struct HttpResponder<'a> {
+    slot_index: usize,
     slot: &'a mut ConnSlot,
     /// Reusable formatting scratch buffer. Write dynamic bodies here and call
     /// [`Self::respond_scratch`] to avoid per-request heap allocation.
@@ -218,6 +230,23 @@ impl HttpResponder<'_> {
         self.slot.mode = ConnMode::WebSocket;
         true
     }
+
+    /// Defers the HTTP response so an asynchronous task (for example cross-node
+    /// forwarding via [`crate::MetalHttpClient`]) can supply the reply later
+    /// via [`MetalHttpWsServer::complete_deferred`].
+    ///
+    /// If the client disconnects or times out before completion, the returned
+    /// [`HttpDeferredToken`]'s generation check guarantees the stale reply is
+    /// safely discarded.
+    pub fn defer(&mut self, keep_alive: bool) -> HttpDeferredToken {
+        self.responded = true;
+        self.slot.mode = ConnMode::HttpDeferred;
+        HttpDeferredToken {
+            slot_index: self.slot_index,
+            generation: self.slot.generation,
+            keep_alive,
+        }
+    }
 }
 
 /// Outbound reply handle passed to the [`MetalHttpWsServer::poll`] WebSocket
@@ -243,6 +272,7 @@ impl WsReply<'_> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConnMode {
     HttpRead,
+    HttpDeferred,
     HttpWriteKeepAlive,
     HttpWriteClose,
     WebSocket,
@@ -254,6 +284,7 @@ struct ConnSlot {
     tls_enabled: bool,
     tls: Option<MetalTlsSession>,
     mode: ConnMode,
+    generation: u64,
     was_active: bool,
     pending_recycle: bool,
     last_activity_ms: u64,
@@ -266,6 +297,7 @@ impl ConnSlot {
     fn reset(&mut self) {
         self.tls = None;
         self.mode = ConnMode::HttpRead;
+        self.generation = self.generation.wrapping_add(1).max(1);
         self.was_active = false;
         self.pending_recycle = false;
         self.last_activity_ms = 0;
@@ -376,6 +408,7 @@ impl MetalHttpWsServer {
             tls_enabled,
             tls: None,
             mode: ConnMode::HttpRead,
+            generation: 1,
             was_active: false,
             pending_recycle: false,
             last_activity_ms: 0,
@@ -413,6 +446,27 @@ impl MetalHttpWsServer {
     #[inline]
     pub const fn timed_out_connections(&self) -> u64 {
         self.timed_out_connections
+    }
+
+    /// Completes a previously deferred HTTP request ([`HttpResponder::defer`])
+    /// by queuing the HTTP/1.1 response if the connection is still open with a
+    /// matching slot generation. Returns `true` if queued, or `false` if the
+    /// client disconnected or timed out.
+    pub fn complete_deferred(
+        &mut self,
+        token: HttpDeferredToken,
+        status: &str,
+        content_type: &str,
+        body: &[u8],
+    ) -> bool {
+        let Some(slot) = self.slots.get_mut(token.slot_index) else {
+            return false;
+        };
+        if slot.generation != token.generation || slot.mode != ConnMode::HttpDeferred {
+            return false;
+        }
+        queue_http_response(slot, status, content_type, body, token.keep_alive);
+        true
     }
 
     /// Broadcasts a UTF-8 text WebSocket frame to all upgraded WS/WSS clients.
@@ -593,9 +647,9 @@ impl MetalHttpWsServer {
             } else {
                 match slot.mode {
                     ConnMode::HttpRead => idle_ms >= self.cfg.timeouts.http_header_ms,
-                    ConnMode::HttpWriteKeepAlive | ConnMode::HttpWriteClose => {
-                        idle_ms >= self.cfg.timeouts.write_stall_ms
-                    }
+                    ConnMode::HttpDeferred
+                    | ConnMode::HttpWriteKeepAlive
+                    | ConnMode::HttpWriteClose => idle_ms >= self.cfg.timeouts.write_stall_ms,
                     ConnMode::WebSocket => idle_ms >= self.cfg.timeouts.ws_idle_ms,
                 }
             };
@@ -670,6 +724,7 @@ impl MetalHttpWsServer {
                                     ws_clients: self.ws_clients,
                                 };
                                 let mut responder = HttpResponder {
+                                    slot_index: idx,
                                     slot,
                                     scratch: &mut self.body_scratch,
                                     responded: false,
@@ -698,6 +753,11 @@ impl MetalHttpWsServer {
                         );
                         slot.rx_buf.clear();
                     } else if sock.state() == TcpState::CloseWait || tls_peer_closed {
+                        sock.close();
+                    }
+                }
+                ConnMode::HttpDeferred => {
+                    if sock.state() == TcpState::CloseWait || tls_peer_closed {
                         sock.close();
                     }
                 }

@@ -55,8 +55,8 @@ pub use crate::http_client::{
 };
 #[cfg(feature = "http")]
 pub use crate::http_server::{
-    HttpPollOutcome, HttpRequest, HttpResponder, HttpServerConfig, MetalHttpWsServer, WsReply,
-    parse_query_usize, push_u64_ascii_str,
+    HttpDeferredToken, HttpPollOutcome, HttpRequest, HttpResponder, HttpServerConfig,
+    MetalHttpWsServer, WsReply, parse_query_usize, push_u64_ascii_str,
 };
 #[cfg(feature = "smoltcp")]
 pub use crate::net_smoltcp::{
