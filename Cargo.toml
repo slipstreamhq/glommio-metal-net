@@ -1,0 +1,51 @@
+[package]
+name         = "glommio-metal-net"
+version      = "0.1.0"
+edition      = "2024"
+rust-version = "1.92"
+license      = "Apache-2.0 OR MIT"
+authors      = ["Henrik Ma Johansson <dahankzter@gmail.com>"]
+repository   = "https://github.com/slipstreamhq/glommio-metal-net"
+readme       = "README.md"
+description  = "Pure-Rust #![no_std] + alloc Layer 3 bare-metal networking, hardware TLS 1.3 / QUIC crypto (AES-NI/PCLMULQDQ/AVX2/SHA-NI & ARMv8 AES/PMULL/SHA2), smoltcp RSS pool, and reusable HTTP/1.1, WebSocket, and HTTP/3 servers for Glommio unikernels."
+keywords     = ["no-std", "bare-metal", "tls", "quic", "http3"]
+categories   = ["no-std", "network-programming", "web-programming::http-server"]
+
+[features]
+default = ["smoltcp"]
+smoltcp = ["dep:smoltcp"]
+metal-net = [
+    "smoltcp",
+    "smoltcp/proto-dhcpv4",
+    "smoltcp/socket-dhcpv4",
+    "dep:glommio-metal-runtime",
+]
+tls = [
+    "dep:rustls",
+    "dep:rustls-pki-types",
+    "dep:x25519-dalek",
+    "dep:ed25519-dalek",
+    "dep:zeroize",
+]
+quic = ["tls", "metal-net", "dep:quic-core"]
+http = ["metal-net", "tls", "dep:bytes", "dep:ws-core"]
+h3   = ["quic"]
+
+[dependencies]
+bytes = { version = "1", default-features = false, optional = true }
+ed25519-dalek = { version = "2", default-features = false, features = ["zeroize"], optional = true }
+glommio-metal-drivers = { git = "https://github.com/slipstreamhq/glommio-metal-drivers.git", rev = "1b4cb1f", default-features = false }
+glommio-metal-hal = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "61eee39", default-features = false, features = ["alloc"] }
+glommio-metal-runtime = { git = "https://github.com/slipstreamhq/glommio-metal-runtime.git", rev = "b1ea149", default-features = false, optional = true }
+quic-core = { git = "https://github.com/slipstreamhq/quic-core.git", rev = "feb76d0", default-features = false, features = ["h3"], optional = true }
+rustls = { version = "0.23", default-features = false, optional = true }
+rustls-pki-types = { version = "1.12", default-features = false, features = ["alloc"], optional = true }
+smoltcp = { version = "0.12", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "socket-tcp", "socket-udp"], optional = true }
+ws-core = { git = "https://github.com/slipstreamhq/ws-core.git", rev = "9cfef1b", default-features = false, optional = true }
+x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "zeroize"], optional = true }
+zeroize = { version = "1.8", default-features = false, optional = true }
+
+[dev-dependencies]
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+sha2 = { version = "0.10", default-features = false, features = ["force-soft"] }
