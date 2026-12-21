@@ -18,7 +18,7 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::{sync::Arc, vec, vec::Vec};
+use alloc::{collections::BTreeMap, sync::Arc, vec, vec::Vec};
 use core::{
     fmt,
     sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
@@ -42,7 +42,7 @@ use smoltcp::{
         },
     },
     time::Instant as SmolInstant,
-    wire::{EthernetAddress, IpCidr, IpEndpoint, Ipv4Address, Ipv4Cidr},
+    wire::{EthernetAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address, Ipv4Cidr},
 };
 
 use glommio_metal_drivers::IoTopologyPlan;
@@ -585,6 +585,123 @@ impl MetalUdpSocket {
         f(buf);
         self.tx_datagrams = self.tx_datagrams.saturating_add(1);
         Ok(())
+    }
+}
+
+/// Default per-destination cooldown (`500 ms`) applied by [`MetalUdpArpGuard`]
+/// after an unresolved ARP lookup stalls a `smoltcp` UDP socket's TX FIFO.
+pub const DEFAULT_ARP_HOL_COOLDOWN_MS: u64 = 500;
+
+/// Guards `smoltcp`'s single-FIFO `udp::Socket` transmit ring against ARP
+/// head-of-line (HOL) blocking when a peer IPv4 address is dead or unreachable.
+///
+/// In `smoltcp 0.12`, when a UDP packet cannot be transmitted immediately due
+/// to an unresolved L2 neighbor (ARP), the packet remains stuck at the head of
+/// the socket's TX queue, blocking all subsequent UDP datagrams to live peers
+/// until ARP resolves. [`MetalUdpArpGuard::send_isolated`] flushes egress after
+/// enqueuing, detects a stalled TX head, drains and delivers any queued inbound
+/// RX datagrams via `on_spilled_rx` so nothing is dropped, resets the stalled
+/// TX head via `close`/`bind`, and places the unreachable IPv4 address on a
+/// short cooldown (cleared immediately when any packet arrives from that peer).
+#[derive(Debug, Clone)]
+pub struct MetalUdpArpGuard {
+    cooldown_until_ms: BTreeMap<[u8; 4], u64>,
+    cooldown_ms: u64,
+}
+
+impl Default for MetalUdpArpGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MetalUdpArpGuard {
+    /// Creates a new guard with [`DEFAULT_ARP_HOL_COOLDOWN_MS`] (`500 ms`).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_cooldown_ms(DEFAULT_ARP_HOL_COOLDOWN_MS)
+    }
+
+    /// Creates a new guard with a custom per-IP cooldown duration in milliseconds.
+    #[must_use]
+    pub fn with_cooldown_ms(cooldown_ms: u64) -> Self {
+        Self {
+            cooldown_until_ms: BTreeMap::new(),
+            cooldown_ms: cooldown_ms.max(1),
+        }
+    }
+
+    /// Clears any active cooldown for `ipv4` (call whenever an inbound packet
+    /// proves that peer is reachable).
+    #[inline]
+    pub fn note_peer_alive(&mut self, ipv4: [u8; 4]) {
+        self.cooldown_until_ms.remove(&ipv4);
+    }
+
+    /// Returns `true` if sends to `ipv4` are currently suppressed until
+    /// `now_ms` advances past the cooldown deadline.
+    #[inline]
+    #[must_use]
+    pub fn is_cooled_down(&self, ipv4: [u8; 4], now_ms: u64) -> bool {
+        self.cooldown_until_ms
+            .get(&ipv4)
+            .is_some_and(|&until| now_ms < until)
+    }
+
+    /// Marks `ipv4` unreachable for the configured cooldown window.
+    #[inline]
+    pub fn mark_stalled(&mut self, ipv4: [u8; 4], now_ms: u64) {
+        self.cooldown_until_ms
+            .insert(ipv4, now_ms.saturating_add(self.cooldown_ms));
+    }
+
+    /// Transmits `payload` to `dest` on `sock`, isolating the socket's TX FIFO
+    /// against unresolved ARP stalls without dropping inbound RX packets.
+    ///
+    /// Returns `true` if the datagram left the socket's TX queue immediately,
+    /// or `false` if the destination was in cooldown, stalled on ARP, or
+    /// rejected by `try_send`.
+    pub fn send_isolated(
+        &mut self,
+        stack: &mut MetalNetStack<'_>,
+        sock: &mut MetalUdpSocket,
+        dest: IpEndpoint,
+        payload: &[u8],
+        now_ms: u64,
+        mut on_spilled_rx: impl FnMut(&[u8], IpEndpoint),
+    ) -> bool {
+        let IpAddress::Ipv4(v4) = dest.addr;
+        let ip = v4.octets();
+        if self.is_cooled_down(ip, now_ms) {
+            return false;
+        }
+        if sock.try_send(stack.sockets_mut(), dest, payload).is_err() {
+            return false;
+        }
+        let _ = stack.flush_egress();
+        let handle = sock.handle();
+        let port = sock.local_port();
+        let stuck = stack
+            .sockets_mut()
+            .get::<udp::Socket<'_>>(handle)
+            .send_queue()
+            > 0;
+        if stuck {
+            while sock
+                .try_recv_in_place(stack.sockets_mut(), |data, remote| {
+                    on_spilled_rx(data, remote);
+                })
+                .is_some()
+            {}
+            let raw = stack.sockets_mut().get_mut::<udp::Socket<'_>>(handle);
+            raw.close();
+            let _ = raw.bind(port);
+            self.mark_stalled(ip, now_ms);
+            false
+        } else {
+            self.cooldown_until_ms.remove(&ip);
+            true
+        }
     }
 }
 

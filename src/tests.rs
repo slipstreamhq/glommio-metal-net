@@ -996,3 +996,25 @@ fn end_to_end_no_std_imds_v2_and_s3_client_over_tls13_wire_codec() {
         assert_eq!(got.etag, "snap-etag-1");
     });
 }
+
+#[cfg(feature = "metal-net")]
+#[test]
+fn udp_arp_guard_tracks_cooldown_and_peer_recovery() {
+    use crate::MetalUdpArpGuard;
+
+    let mut guard = MetalUdpArpGuard::with_cooldown_ms(500);
+    let dead = [10, 0, 42, 12];
+    let live = [10, 0, 42, 11];
+    assert!(!guard.is_cooled_down(dead, 1_000));
+    guard.mark_stalled(dead, 1_000);
+    assert!(guard.is_cooled_down(dead, 1_000));
+    assert!(guard.is_cooled_down(dead, 1_499));
+    assert!(!guard.is_cooled_down(dead, 1_500));
+    assert!(!guard.is_cooled_down(live, 1_200));
+
+    // Receiving a packet from the previously stalled peer clears cooldown immediately.
+    guard.mark_stalled(dead, 2_000);
+    assert!(guard.is_cooled_down(dead, 2_100));
+    guard.note_peer_alive(dead);
+    assert!(!guard.is_cooled_down(dead, 2_100));
+}
