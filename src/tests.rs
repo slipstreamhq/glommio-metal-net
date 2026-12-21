@@ -1018,3 +1018,73 @@ fn udp_arp_guard_tracks_cooldown_and_peer_recovery() {
     guard.note_peer_alive(dead);
     assert!(!guard.is_cooled_down(dead, 2_100));
 }
+
+#[cfg(feature = "metal-net")]
+#[test]
+fn rss_steer_classifies_dhcp_ephemeral_control_udp_and_survives_hostile_fuzz() {
+    use alloc::vec::Vec;
+
+    use crate::{RssSteerConfig, SharedRssSteer};
+
+    fn make_ipv4_frame(proto: u8, ihl_words: u8, frag_off: u16, src_port: u16, dst_port: u16) -> Vec<u8> {
+        let ihl = usize::from(ihl_words) * 4;
+        let mut f = alloc::vec![0u8; 14 + ihl + 8];
+        f[12] = 0x08;
+        f[13] = 0x00; // IPv4
+        f[14] = (4 << 4) | (ihl_words & 0x0F);
+        f[20..22].copy_from_slice(&frag_off.to_be_bytes());
+        f[23] = proto;
+        let l4 = 14 + ihl;
+        f[l4..l4 + 2].copy_from_slice(&src_port.to_be_bytes());
+        f[l4 + 2..l4 + 4].copy_from_slice(&dst_port.to_be_bytes());
+        f
+    }
+
+    let cfg = RssSteerConfig::default_client_steering().with_extra_udp_ports([7946, 7947, 0, 0]);
+    let shared = SharedRssSteer::new(cfg);
+
+    // DHCPv4 reply (UDP dst 68) -> steer to Core 0
+    assert!(shared.should_steer(&make_ipv4_frame(17, 5, 0, 67, 68)));
+    // Outbound IMDSv2 / S3 / VPC forward TCP reply (dst in 49152..=65535) -> steer
+    assert!(shared.should_steer(&make_ipv4_frame(6, 5, 0, 443, 52_100)));
+    assert!(shared.should_steer(&make_ipv4_frame(6, 6, 0, 80, 49_152))); // with IPv4 options (IHL=6)
+    // Outbound DNS UDP reply (dst in 49152..=65535) -> steer
+    assert!(shared.should_steer(&make_ipv4_frame(17, 5, 0, 53, 60_000)));
+    // SWIM (:7946) and Raft (:7947) UDP -> steer to Core 0
+    assert!(shared.should_steer(&make_ipv4_frame(17, 5, 0, 7946, 7946)));
+    assert!(shared.should_steer(&make_ipv4_frame(17, 5, 0, 7947, 7947)));
+    // Inbound client HTTP :8080, Admin :9644, TLS/H3 :8443 -> MUST stay local on AP core!
+    assert!(!shared.should_steer(&make_ipv4_frame(6, 5, 0, 54_321, 8080)));
+    assert!(!shared.should_steer(&make_ipv4_frame(6, 5, 0, 54_321, 9644)));
+    assert!(!shared.should_steer(&make_ipv4_frame(6, 5, 0, 54_321, 8443)));
+    assert!(!shared.should_steer(&make_ipv4_frame(17, 5, 0, 54_321, 8443)));
+    // TCP packets to 7946 must NOT match extra_udp_ports
+    assert!(!shared.should_steer(&make_ipv4_frame(6, 5, 0, 54_321, 7946)));
+    // Non-initial IPv4 fragment must NOT match
+    assert!(!shared.should_steer(&make_ipv4_frame(6, 5, 1, 443, 52_100)));
+    // Non-IPv4 (ARP / IPv6) must NOT match
+    let mut arp = make_ipv4_frame(17, 5, 0, 67, 68);
+    arp[12] = 0x08;
+    arp[13] = 0x06;
+    assert!(!shared.should_steer(&arp));
+
+    // Dynamic atomic port update (after IMDSv2 user_data loads custom ports)
+    shared.set_extra_udp_ports([17946, 17947, 0, 0]);
+    assert!(!shared.should_steer(&make_ipv4_frame(17, 5, 0, 7946, 7946)));
+    assert!(shared.should_steer(&make_ipv4_frame(17, 5, 0, 17946, 17946)));
+    assert!(shared.should_steer(&make_ipv4_frame(17, 5, 0, 17947, 17947)));
+
+    // Hostile fuzz: 10,000 arbitrary truncated/corrupt/random frames must never panic.
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut buf = Vec::with_capacity(96);
+    for i in 0..10_000usize {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let len = (seed as usize) % 96;
+        buf.clear();
+        for j in 0..len {
+            seed = seed.wrapping_mul(2862933555777941757).wrapping_add(3037000493 ^ (i as u64) ^ (j as u64));
+            buf.push((seed >> 24) as u8);
+        }
+        let _ = shared.should_steer(&buf);
+    }
+}

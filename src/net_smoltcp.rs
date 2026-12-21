@@ -401,6 +401,17 @@ pub enum MetalRxToken<'a> {
     Ena(EnaRxBuffer<'a>),
 }
 
+impl MetalRxToken<'_> {
+    /// Borrows the raw Ethernet frame bytes directly from the NIC DMA ring.
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Virtio(buf) => buf.as_slice(),
+            Self::Ena(buf) => buf.as_slice(),
+        }
+    }
+}
+
 impl phy::RxToken for MetalRxToken<'_> {
     fn consume<R, F>(self, f: F) -> R
     where

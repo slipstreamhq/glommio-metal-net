@@ -21,12 +21,16 @@
 use alloc::{collections::BTreeMap, sync::Arc, vec, vec::Vec};
 use core::{
     fmt,
+    future::Future,
+    pin::Pin,
     sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
+    task::{Context, Poll},
     time::Duration,
 };
 
 use glommio_metal_runtime::{
-    device_irq_count, now, sleep, timeout, wait_for_device_irq, yield_now,
+    DeviceIrqWait, MetalReceiver, MetalRecvFuture, MetalSender, device_irq_count, metal_channel,
+    now, sleep, timeout, wait_for_device_irq, yield_now,
 };
 use smoltcp::{
     iface::{
@@ -385,6 +389,233 @@ pub fn configure_low_latency_tcp(sock: &mut smoltcp::socket::tcp::Socket<'_>) {
     sock.set_ack_delay(None);
 }
 
+/// Default bounded cross-core capacity (`256` frames, ~384 KiB worst-case) for
+/// steering Core-0-owned client/control frames from secondary RSS NIC queues.
+pub const RSS_STEER_QUEUE_CAP: usize = 256;
+
+/// Policy defining which inbound IPv4 frames arriving on secondary RSS NIC
+/// queues (`queue_index >= 1`) must be intercepted *before* the secondary
+/// `smoltcp` stack sees them (preventing spurious TCP RST / ICMP Port
+/// Unreachable) and steered lock-free to Core 0's primary [`MetalNetStack`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RssSteerConfig {
+    /// Steer inbound IPv4 UDP packets addressed to port `68` (DHCPv4 replies)
+    /// to Core 0. Defaults to `true`.
+    pub steer_dhcp_client: bool,
+    /// Optional inclusive `(start, end)` destination port range for Core 0's
+    /// outbound TCP/UDP client sockets (for example `MetalHttpClient` ephemeral
+    /// ports `49_152..=65_535`).
+    pub client_ephemeral_range: Option<(u16, u16)>,
+    /// Up to 4 additional IPv4 UDP destination ports steered to Core 0 (for
+    /// example cluster SWIM `:7946` and Raft `:7947`). `0` entries are ignored.
+    pub extra_udp_ports: [u16; 4],
+}
+
+impl Default for RssSteerConfig {
+    fn default() -> Self {
+        Self::default_client_steering()
+    }
+}
+
+impl RssSteerConfig {
+    /// Default RSS steering covering DHCPv4 (`udp/68`) and `MetalHttpClient`
+    /// ephemeral client ports (`tcp+udp/49152..=65535`).
+    #[inline]
+    #[must_use]
+    pub const fn default_client_steering() -> Self {
+        Self {
+            steer_dhcp_client: true,
+            client_ephemeral_range: Some((49_152, 65_535)),
+            extra_udp_ports: [0; 4],
+        }
+    }
+
+    /// Configures up to 4 additional IPv4 UDP destination ports steered to Core 0.
+    #[inline]
+    #[must_use]
+    pub const fn with_extra_udp_ports(mut self, ports: [u16; 4]) -> Self {
+        self.extra_udp_ports = ports;
+        self
+    }
+
+    /// Classifies raw Ethernet `frame` in O(1) without allocating, returning
+    /// `true` if it belongs to Core 0's control/client sockets.
+    #[inline]
+    #[must_use]
+    pub fn should_steer(&self, frame: &[u8]) -> bool {
+        should_steer_ipv4_frame(
+            frame,
+            self.steer_dhcp_client,
+            self.client_ephemeral_range,
+            self.extra_udp_ports,
+        )
+    }
+}
+
+#[inline]
+fn pack_udp_ports(ports: [u16; 4]) -> u64 {
+    u64::from(ports[0])
+        | (u64::from(ports[1]) << 16)
+        | (u64::from(ports[2]) << 32)
+        | (u64::from(ports[3]) << 48)
+}
+
+#[inline]
+fn unpack_udp_ports(packed: u64) -> [u16; 4] {
+    [
+        (packed & 0xFFFF) as u16,
+        ((packed >> 16) & 0xFFFF) as u16,
+        ((packed >> 32) & 0xFFFF) as u16,
+        ((packed >> 48) & 0xFFFF) as u16,
+    ]
+}
+
+#[inline]
+fn pack_ephemeral_range(range: Option<(u16, u16)>) -> u32 {
+    match range {
+        Some((start, end)) if start > 0 && start <= end => (u32::from(start) << 16) | u32::from(end),
+        _ => 0,
+    }
+}
+
+#[inline]
+fn unpack_ephemeral_range(packed: u32) -> Option<(u16, u16)> {
+    if packed == 0 {
+        None
+    } else {
+        Some(((packed >> 16) as u16, (packed & 0xFFFF) as u16))
+    }
+}
+
+/// Pure O(1) Ethernet/IPv4/L4 packet classifier for RSS steering.
+#[inline]
+pub(crate) fn should_steer_ipv4_frame(
+    frame: &[u8],
+    steer_dhcp_client: bool,
+    client_ephemeral_range: Option<(u16, u16)>,
+    extra_udp_ports: [u16; 4],
+) -> bool {
+    if frame.len() < 14 + 20 + 4 {
+        return false;
+    }
+    // EtherType must be IPv4 (`0x0800`).
+    if frame[12] != 0x08 || frame[13] != 0x00 {
+        return false;
+    }
+    let ver_ihl = frame[14];
+    if (ver_ihl >> 4) != 4 {
+        return false;
+    }
+    let ihl = usize::from(ver_ihl & 0x0F) * 4;
+    if ihl < 20 || 14 + ihl + 4 > frame.len() {
+        return false;
+    }
+    // Non-initial IPv4 fragments do not carry an L4 destination port header.
+    let frag_off = u16::from_be_bytes([frame[20], frame[21]]) & 0x1FFF;
+    if frag_off != 0 {
+        return false;
+    }
+    let proto = frame[23];
+    if proto != 6 && proto != 17 {
+        return false;
+    }
+    let l4 = 14 + ihl;
+    let dst_port = u16::from_be_bytes([frame[l4 + 2], frame[l4 + 3]]);
+
+    if proto == 17 {
+        if steer_dhcp_client && dst_port == 68 {
+            return true;
+        }
+        if dst_port != 0 && extra_udp_ports.contains(&dst_port) {
+            return true;
+        }
+    }
+    if let Some((start, end)) = client_ephemeral_range
+        && dst_port >= start
+        && dst_port <= end
+    {
+        return true;
+    }
+    false
+}
+
+/// Lock-free shared RSS steering filter & telemetry shared between Core 0 and
+/// secondary RSS worker cores (`1..Q`).
+///
+/// Allows Core 0 to update steered UDP control-plane ports atomically after
+/// loading runtime boot configuration (for example IMDSv2 `user_data`).
+#[derive(Debug)]
+pub struct SharedRssSteer {
+    steer_dhcp_client: AtomicBool,
+    ephemeral_packed: AtomicU32,
+    extra_udp_packed: AtomicU64,
+    steered_frames: AtomicU64,
+    steered_drops: AtomicU64,
+}
+
+impl SharedRssSteer {
+    /// Creates a new [`SharedRssSteer`] initialized from `config`.
+    #[must_use]
+    pub fn new(config: RssSteerConfig) -> Self {
+        Self {
+            steer_dhcp_client: AtomicBool::new(config.steer_dhcp_client),
+            ephemeral_packed: AtomicU32::new(pack_ephemeral_range(config.client_ephemeral_range)),
+            extra_udp_packed: AtomicU64::new(pack_udp_ports(config.extra_udp_ports)),
+            steered_frames: AtomicU64::new(0),
+            steered_drops: AtomicU64::new(0),
+        }
+    }
+
+    /// Atomically updates the steered extra IPv4 UDP destination ports across
+    /// all secondary RSS worker cores.
+    #[inline]
+    pub fn set_extra_udp_ports(&self, ports: [u16; 4]) {
+        self.extra_udp_packed
+            .store(pack_udp_ports(ports), Ordering::Release);
+    }
+
+    /// Atomically updates the steered client ephemeral TCP/UDP port range.
+    #[inline]
+    pub fn set_client_ephemeral_range(&self, range: Option<(u16, u16)>) {
+        self.ephemeral_packed
+            .store(pack_ephemeral_range(range), Ordering::Release);
+    }
+
+    /// Returns `true` if raw Ethernet `frame` matches the active steering rules.
+    #[inline]
+    #[must_use]
+    pub fn should_steer(&self, frame: &[u8]) -> bool {
+        let dhcp = self.steer_dhcp_client.load(Ordering::Relaxed);
+        let eph = unpack_ephemeral_range(self.ephemeral_packed.load(Ordering::Acquire));
+        let udp = unpack_udp_ports(self.extra_udp_packed.load(Ordering::Acquire));
+        should_steer_ipv4_frame(frame, dhcp, eph, udp)
+    }
+
+    /// Total frames successfully steered from secondary queues to Core 0.
+    #[inline]
+    #[must_use]
+    pub fn steered_frames(&self) -> u64 {
+        self.steered_frames.load(Ordering::Relaxed)
+    }
+
+    /// Total steered frames dropped because the bounded cross-core channel was full.
+    #[inline]
+    #[must_use]
+    pub fn steered_drops(&self) -> u64 {
+        self.steered_drops.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn record_steered(&self) {
+        self.steered_frames.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn record_drop(&self) {
+        self.steered_drops.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Configuration for [`MetalNetStack`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NetStackConfig {
@@ -399,6 +630,10 @@ pub struct NetStackConfig {
     /// Adaptive NAPI busy-poll window after observed RX/TX activity before
     /// parking into MSI-X / `HLT`. Set to `Duration::ZERO` to park immediately.
     pub busy_poll_window: Duration,
+    /// Optional multi-queue RSS steering configuration routing Core 0's
+    /// DHCPv4, outbound client replies, and control-plane UDP datagrams from
+    /// secondary RSS queues back to Core 0.
+    pub rss_steer: Option<RssSteerConfig>,
 }
 
 impl Default for NetStackConfig {
@@ -409,6 +644,7 @@ impl Default for NetStackConfig {
             fallback_ipv4: Some(StaticFallbackIpv4::qemu_slirp()),
             poll_fallback_interval: Duration::from_millis(2),
             busy_poll_window: DEFAULT_BUSY_POLL_WINDOW,
+            rss_steer: None,
         }
     }
 }
@@ -423,6 +659,7 @@ impl NetStackConfig {
             fallback_ipv4: Some(StaticFallbackIpv4::qemu_slirp()),
             poll_fallback_interval: Duration::from_millis(2),
             busy_poll_window: DEFAULT_BUSY_POLL_WINDOW,
+            rss_steer: None,
         }
     }
 
@@ -444,6 +681,14 @@ impl NetStackConfig {
     #[inline]
     pub const fn with_busy_poll_window(mut self, window: Duration) -> Self {
         self.busy_poll_window = window;
+        self
+    }
+
+    /// Enables (or disables with `None`) lock-free cross-core RSS frame
+    /// steering from secondary queues to Core 0 inside [`MetalNetPool`].
+    #[inline]
+    pub const fn with_rss_steer(mut self, steer: Option<RssSteerConfig>) -> Self {
+        self.rss_steer = steer;
         self
     }
 }
@@ -891,6 +1136,166 @@ fn build_synthetic_arp_reply(
     f
 }
 
+/// Secondary-queue [`smoltcp::phy::Device`] wrapper that snoops ARP AND
+/// intercepts frames matching [`SharedRssSteer`] before the secondary `smoltcp`
+/// interface can emit spurious TCP RST or ICMP Port Unreachable replies.
+struct RssSteerDevice<'a> {
+    nic: &'a mut MetalNetSmoltcp,
+    shared: &'a SharedIpConfig,
+    subnet: Option<Ipv4Cidr>,
+    steer: &'a SharedRssSteer,
+    steer_tx: &'a MetalSender<Vec<u8>>,
+    steered_in_pass: &'a mut usize,
+}
+
+impl Device for RssSteerDevice<'_> {
+    type RxToken<'a>
+        = ArpSnoopRxToken<'a>
+    where
+        Self: 'a;
+    type TxToken<'a>
+        = crate::net_smoltcp::MetalTxToken<'a>
+    where
+        Self: 'a;
+
+    fn receive(
+        &mut self,
+        timestamp: SmolInstant,
+    ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        let (rx, tx) = self.nic.receive(timestamp)?;
+        let frame = rx.as_slice();
+        if self.steer.should_steer(frame) {
+            snoop_ethernet_arp(frame, self.shared, self.subnet);
+            match self.steer_tx.try_send(frame.to_vec()) {
+                Ok(()) => self.steer.record_steered(),
+                Err(_) => self.steer.record_drop(),
+            }
+            *self.steered_in_pass = self.steered_in_pass.saturating_add(1);
+            // Dropping `(rx, tx)` reposts the NIC RX descriptor immediately.
+            return None;
+        }
+        Some((
+            ArpSnoopRxToken {
+                inner: rx,
+                shared: self.shared,
+                subnet: self.subnet,
+            },
+            tx,
+        ))
+    }
+
+    fn transmit(&mut self, timestamp: SmolInstant) -> Option<Self::TxToken<'_>> {
+        self.nic.transmit(timestamp)
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        self.nic.capabilities()
+    }
+}
+
+/// Primary-queue [`smoltcp::phy::Device`] injecting a single steered Ethernet
+/// frame received from a secondary RSS queue into Core 0's `smoltcp` interface
+/// while using Core 0's real NIC TX ring for any immediate protocol response.
+struct SteeredIngressDevice<'a> {
+    nic: &'a mut MetalNetSmoltcp,
+    frame: Option<Vec<u8>>,
+    shared: Option<&'a SharedIpConfig>,
+    subnet: Option<Ipv4Cidr>,
+}
+
+struct SteeredRxToken<'a> {
+    frame: Vec<u8>,
+    shared: Option<&'a SharedIpConfig>,
+    subnet: Option<Ipv4Cidr>,
+}
+
+impl phy::RxToken for SteeredRxToken<'_> {
+    fn consume<R, F>(self, f: F) -> R
+    where
+        F: FnOnce(&[u8]) -> R,
+    {
+        if let Some(shared) = self.shared {
+            snoop_ethernet_arp(&self.frame, shared, self.subnet);
+        }
+        f(&self.frame)
+    }
+}
+
+impl Device for SteeredIngressDevice<'_> {
+    type RxToken<'a>
+        = SteeredRxToken<'a>
+    where
+        Self: 'a;
+    type TxToken<'a>
+        = crate::net_smoltcp::MetalTxToken<'a>
+    where
+        Self: 'a;
+
+    fn receive(
+        &mut self,
+        timestamp: SmolInstant,
+    ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        self.frame.as_ref()?;
+        let tx = self.nic.transmit(timestamp)?;
+        let frame = self.frame.take()?;
+        Some((
+            SteeredRxToken {
+                frame,
+                shared: self.shared,
+                subnet: self.subnet,
+            },
+            tx,
+        ))
+    }
+
+    fn transmit(&mut self, timestamp: SmolInstant) -> Option<Self::TxToken<'_>> {
+        self.nic.transmit(timestamp)
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        self.nic.capabilities()
+    }
+}
+
+/// Race-free combined waiter parking Core 0 until EITHER its own NIC MSI-X
+/// interrupt fires OR a secondary RSS core steers a frame into `steer_rx`.
+///
+/// Any received steered frame is stored immediately into `steered_staged` so
+/// cancellation (for example by `timeout`) can never drop a popped frame.
+struct WaitNetOrSteer<'a, F: FnMut() -> bool + Unpin> {
+    irq_wait: DeviceIrqWait<F>,
+    steer_recv: Option<MetalRecvFuture<'a, Vec<u8>>>,
+    steered_staged: &'a mut Option<Vec<u8>>,
+}
+
+impl<F: FnMut() -> bool + Unpin> Future for WaitNetOrSteer<'_, F> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        if this.steered_staged.is_some() {
+            return Poll::Ready(());
+        }
+        if let Some(recv) = this.steer_recv.as_mut() {
+            match Pin::new(recv).poll(cx) {
+                Poll::Ready(Some(frame)) => {
+                    *this.steered_staged = Some(frame);
+                    return Poll::Ready(());
+                }
+                Poll::Ready(None) => {
+                    // All secondary senders closed (shutdown); stop polling closed channel.
+                    this.steer_recv = None;
+                }
+                Poll::Pending => {}
+            }
+        }
+        match Pin::new(&mut this.irq_wait).poll(cx) {
+            Poll::Ready(_) => Poll::Ready(()),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
 /// Bare-metal async IPv4/DHCPv4 + MSI-X network stack over [`MetalNetSmoltcp`]
 /// with SPDK-style batched RX/TX doorbell coalescing.
 pub struct MetalNetStack<'a> {
@@ -899,6 +1304,10 @@ pub struct MetalNetStack<'a> {
     sockets: SocketSet<'a>,
     dhcp_handle: Option<SocketHandle>,
     shared_ip: Option<Arc<SharedIpConfig>>,
+    shared_steer: Option<Arc<SharedRssSteer>>,
+    steer_rx: Option<MetalReceiver<Vec<u8>>>,
+    steered_staged: Option<Vec<u8>>,
+    steer_tx: Option<MetalSender<Vec<u8>>>,
     observed_ip_version: u64,
     observed_arp_version: u64,
     irq_slot: u8,
@@ -951,6 +1360,10 @@ impl<'a> MetalNetStack<'a> {
             sockets,
             dhcp_handle,
             shared_ip,
+            shared_steer: None,
+            steer_rx: None,
+            steered_staged: None,
+            steer_tx: None,
             observed_ip_version: 0,
             observed_arp_version: 0,
             irq_slot: config.irq_slot,
@@ -963,6 +1376,24 @@ impl<'a> MetalNetStack<'a> {
             dns_server: None,
             using_fallback: false,
         }
+    }
+
+    fn attach_primary_steer(
+        &mut self,
+        shared_steer: Arc<SharedRssSteer>,
+        steer_rx: MetalReceiver<Vec<u8>>,
+    ) {
+        self.shared_steer = Some(shared_steer);
+        self.steer_rx = Some(steer_rx);
+    }
+
+    fn attach_worker_steer(
+        &mut self,
+        shared_steer: Arc<SharedRssSteer>,
+        steer_tx: MetalSender<Vec<u8>>,
+    ) {
+        self.shared_steer = Some(shared_steer);
+        self.steer_tx = Some(steer_tx);
     }
 
     /// Wraps a secondary per-core RSS queue (`queue_index >= 1`) in a lock-free
@@ -987,6 +1418,10 @@ impl<'a> MetalNetStack<'a> {
             sockets,
             dhcp_handle: None,
             shared_ip: Some(shared_ip),
+            shared_steer: None,
+            steer_rx: None,
+            steered_staged: None,
+            steer_tx: None,
             observed_ip_version: 0,
             observed_arp_version: 0,
             irq_slot,
@@ -1110,10 +1545,35 @@ impl<'a> MetalNetStack<'a> {
         self.nic.doorbell_rings()
     }
 
-    /// Returns `true` if the NIC RX ring currently has at least one pending packet.
+    /// Returns `true` if the NIC RX ring or primary RSS steer inbox currently
+    /// has at least one pending packet.
     #[inline]
     pub fn has_rx_pending(&self) -> bool {
         self.nic.has_rx_pending()
+            || self.steered_staged.is_some()
+            || self.steer_rx.as_ref().is_some_and(|rx| !rx.is_empty())
+    }
+
+    /// Total frames steered from secondary RSS queues to Core 0 (0 if steering disabled).
+    #[inline]
+    pub fn steered_rx_frames(&self) -> u64 {
+        self.shared_steer
+            .as_ref()
+            .map_or(0, |s| s.steered_frames())
+    }
+
+    /// Total steered frames dropped due to bounded cross-core channel saturation.
+    #[inline]
+    pub fn steered_rx_drops(&self) -> u64 {
+        self.shared_steer
+            .as_ref()
+            .map_or(0, |s| s.steered_drops())
+    }
+
+    /// Returns the shared atomic RSS steering filter, if steering is active.
+    #[inline]
+    pub fn shared_rss_steer(&self) -> Option<&Arc<SharedRssSteer>> {
+        self.shared_steer.as_ref()
     }
 
     /// Currently active IPv4 address (either DHCPv4 lease or static fallback).
@@ -1275,64 +1735,78 @@ impl<'a> MetalNetStack<'a> {
         ip_change
     }
 
-    /// Polls the NIC using SPDK-style RX/TX doorbell coalescing, advances
-    /// `smoltcp` (both ingress and egress with microsecond timer precision),
-    /// drives DHCPv4 (on primary Queue 0) or syncs [`SharedIpConfig`] (on
-    /// secondary RSS queues), and activates optional static fallback.
-    pub fn poll(&mut self) -> NetPollOutcome {
-        let now_ns = now().as_nanos();
-        let uptime_ms = now_ns / 1_000_000;
-        let ts = SmolInstant::from_micros((now_ns / 1_000) as i64);
-
-        self.sync_shared_arp(ts);
-        let rx_before = self.nic.rx_packets();
-        let tx_before = self.nic.tx_packets();
+    fn drain_steered_ingress(&mut self, ts: SmolInstant) -> (usize, bool) {
+        if self.steer_rx.is_none() && self.steered_staged.is_none() {
+            return (0, false);
+        }
+        let mut processed = 0usize;
+        let mut socket_changed = false;
         let subnet = self.leased_ip;
-        self.nic.begin_batch();
-        let activity = if let Some(ref shared) = self.shared_ip {
-            let mut snoop = ArpSnoopDevice {
+        for _ in 0..MAX_INGRESS_BURST {
+            let next_frame = if let Some(staged) = self.steered_staged.take() {
+                Some(staged)
+            } else if let Some(ref mut rx) = self.steer_rx {
+                rx.try_recv().ok()
+            } else {
+                None
+            };
+            let Some(frame) = next_frame else {
+                break;
+            };
+            let mut dev = SteeredIngressDevice {
                 nic: &mut self.nic,
-                shared,
+                frame: Some(frame),
+                shared: self.shared_ip.as_deref(),
                 subnet,
             };
-            self.iface.poll(ts, &mut snoop, &mut self.sockets)
-        } else {
-            self.iface.poll(ts, &mut self.nic, &mut self.sockets)
-        };
-        self.nic.commit_batch();
-        if self.nic.rx_packets() != rx_before || self.nic.tx_packets() != tx_before {
-            self.last_activity_ns = now_ns;
+            let res = self
+                .iface
+                .poll_ingress_single(ts, &mut dev, &mut self.sockets);
+            if let Some(undelivered) = dev.frame.take() {
+                // TX ring temporarily full; stage back for next pass without dropping.
+                self.steered_staged = Some(undelivered);
+                break;
+            }
+            processed += 1;
+            if matches!(res, PollIngressSingleResult::SocketStateChanged) {
+                socket_changed = true;
+            }
         }
-
-        let ip_change = self.advance_ip_config(uptime_ms);
-        self.sync_shared_arp(ts);
-
-        NetPollOutcome {
-            uptime_ms,
-            socket_changed: matches!(activity, PollResult::SocketStateChanged),
-            ip_change,
-        }
+        (processed, socket_changed)
     }
 
-    /// Single-pass ingress half of the reactor loop: drains up to 64 inbound
-    /// Ethernet frames into `smoltcp` sockets with microsecond timestamps and
-    /// advances DHCPv4 / [`SharedIpConfig`], **without** running socket egress.
-    ///
-    /// Pair with [`Self::flush_egress`] after application handlers queue replies
-    /// so TCP ACKs piggyback directly onto response segments and NIC doorbells
-    /// are not rung twice per request.
-    pub fn poll_ingress(&mut self) -> NetPollOutcome {
-        let now_ns = now().as_nanos();
-        let uptime_ms = now_ns / 1_000_000;
-        let ts = SmolInstant::from_micros((now_ns / 1_000) as i64);
-
-        self.sync_shared_arp(ts);
-        let rx_before = self.nic.rx_packets();
-        let tx_before = self.nic.tx_packets();
+    fn drain_nic_ingress_inner(&mut self, ts: SmolInstant) -> bool {
         let subnet = self.leased_ip;
         let mut socket_changed = false;
-        self.nic.begin_batch();
-        if let Some(ref shared) = self.shared_ip {
+        if let (Some(shared), Some(steer), Some(steer_tx)) = (
+            self.shared_ip.as_deref(),
+            self.shared_steer.as_deref(),
+            self.steer_tx.as_ref(),
+        ) {
+            for _ in 0..MAX_INGRESS_BURST {
+                let mut steered_in_pass = 0usize;
+                let mut dev = RssSteerDevice {
+                    nic: &mut self.nic,
+                    shared,
+                    subnet,
+                    steer,
+                    steer_tx,
+                    steered_in_pass: &mut steered_in_pass,
+                };
+                match self
+                    .iface
+                    .poll_ingress_single(ts, &mut dev, &mut self.sockets)
+                {
+                    PollIngressSingleResult::None => {
+                        if steered_in_pass == 0 {
+                            break;
+                        }
+                    }
+                    PollIngressSingleResult::PacketProcessed => {}
+                    PollIngressSingleResult::SocketStateChanged => socket_changed = true,
+                }
+            }
+        } else if let Some(shared) = self.shared_ip.as_deref() {
             let mut snoop = ArpSnoopDevice {
                 nic: &mut self.nic,
                 shared,
@@ -1360,8 +1834,67 @@ impl<'a> MetalNetStack<'a> {
                 }
             }
         }
+        socket_changed
+    }
+
+    /// Polls the NIC using SPDK-style RX/TX doorbell coalescing, advances
+    /// `smoltcp` (both ingress and egress with microsecond timer precision),
+    /// drives DHCPv4 (on primary Queue 0) or syncs [`SharedIpConfig`] (on
+    /// secondary RSS queues), and activates optional static fallback.
+    pub fn poll(&mut self) -> NetPollOutcome {
+        let now_ns = now().as_nanos();
+        let uptime_ms = now_ns / 1_000_000;
+        let ts = SmolInstant::from_micros((now_ns / 1_000) as i64);
+
+        self.sync_shared_arp(ts);
+        let rx_before = self.nic.rx_packets();
+        let tx_before = self.nic.tx_packets();
+        self.nic.begin_batch();
+        let (steered_n, steered_changed) = self.drain_steered_ingress(ts);
+        let mut socket_changed = steered_changed || self.drain_nic_ingress_inner(ts);
+        for _ in 0..MAX_EGRESS_BURST {
+            match self.iface.poll_egress(ts, &mut self.nic, &mut self.sockets) {
+                PollResult::None => break,
+                PollResult::SocketStateChanged => socket_changed = true,
+            }
+        }
         self.nic.commit_batch();
-        if self.nic.rx_packets() != rx_before || self.nic.tx_packets() != tx_before {
+        if steered_n > 0 || self.nic.rx_packets() != rx_before || self.nic.tx_packets() != tx_before
+        {
+            self.last_activity_ns = now_ns;
+        }
+
+        let ip_change = self.advance_ip_config(uptime_ms);
+        self.sync_shared_arp(ts);
+
+        NetPollOutcome {
+            uptime_ms,
+            socket_changed,
+            ip_change,
+        }
+    }
+
+    /// Single-pass ingress half of the reactor loop: drains up to 64 inbound
+    /// Ethernet frames into `smoltcp` sockets with microsecond timestamps and
+    /// advances DHCPv4 / [`SharedIpConfig`], **without** running socket egress.
+    ///
+    /// Pair with [`Self::flush_egress`] after application handlers queue replies
+    /// so TCP ACKs piggyback directly onto response segments and NIC doorbells
+    /// are not rung twice per request.
+    pub fn poll_ingress(&mut self) -> NetPollOutcome {
+        let now_ns = now().as_nanos();
+        let uptime_ms = now_ns / 1_000_000;
+        let ts = SmolInstant::from_micros((now_ns / 1_000) as i64);
+
+        self.sync_shared_arp(ts);
+        let rx_before = self.nic.rx_packets();
+        let tx_before = self.nic.tx_packets();
+        self.nic.begin_batch();
+        let (steered_n, steered_changed) = self.drain_steered_ingress(ts);
+        let socket_changed = steered_changed || self.drain_nic_ingress_inner(ts);
+        self.nic.commit_batch();
+        if steered_n > 0 || self.nic.rx_packets() != rx_before || self.nic.tx_packets() != tx_before
+        {
             self.last_activity_ns = now_ns;
         }
 
@@ -1384,12 +1917,20 @@ impl<'a> MetalNetStack<'a> {
         let rx_before = self.nic.rx_packets();
         let tx_before = self.nic.tx_packets();
         self.nic.begin_batch();
-        let res = self.iface.poll(ts, &mut self.nic, &mut self.sockets);
+        let (steered_n, steered_changed) = self.drain_steered_ingress(ts);
+        let mut socket_changed = steered_changed || self.drain_nic_ingress_inner(ts);
+        for _ in 0..MAX_EGRESS_BURST {
+            match self.iface.poll_egress(ts, &mut self.nic, &mut self.sockets) {
+                PollResult::None => break,
+                PollResult::SocketStateChanged => socket_changed = true,
+            }
+        }
         self.nic.commit_batch();
-        if self.nic.rx_packets() != rx_before || self.nic.tx_packets() != tx_before {
+        if steered_n > 0 || self.nic.rx_packets() != rx_before || self.nic.tx_packets() != tx_before
+        {
             self.last_activity_ns = now_ns;
         }
-        (flush_ms, matches!(res, PollResult::SocketStateChanged))
+        (flush_ms, socket_changed)
     }
 
     /// Single-pass egress half paired with [`Self::poll_ingress`]: drains all
@@ -1427,7 +1968,7 @@ impl<'a> MetalNetStack<'a> {
     /// when running on a NIC without MSI-X. Always disarms NIC RX interrupts
     /// via an RAII drop guard even if this future is cancelled.
     pub async fn wait_for_activity(&mut self, max_budget: Duration) {
-        if self.nic.has_rx_pending() {
+        if self.has_rx_pending() {
             return;
         }
         if max_budget.is_zero() {
@@ -1448,7 +1989,7 @@ impl<'a> MetalNetStack<'a> {
                 let deadline_ns = start_ns.saturating_add(spin_ns);
                 let mut spins = 0u32;
                 while now().as_nanos() < deadline_ns {
-                    if self.nic.has_rx_pending() {
+                    if self.has_rx_pending() {
                         return;
                     }
                     spins += 1;
@@ -1460,7 +2001,7 @@ impl<'a> MetalNetStack<'a> {
                     // we are waiting on host DMA (`used.idx`), not a guest spinlock,
                     // and tight `PAUSE` loops trigger KVM PLE / SVM pause-filter VM-exits.
                 }
-                if self.nic.has_rx_pending() {
+                if self.has_rx_pending() {
                     return;
                 }
                 let elapsed = Duration::from_nanos(now().as_nanos().saturating_sub(start_ns));
@@ -1487,15 +2028,24 @@ impl<'a> MetalNetStack<'a> {
 
         if self.nic.msix_enabled() {
             let slot = self.irq_slot;
-            let _disarm = DisarmOnDrop(&self.nic);
-            let _ = timeout(
-                budget,
-                wait_for_device_irq(slot, || {
-                    self.nic.arm_rx_irq();
-                    self.nic.has_rx_pending()
-                }),
-            )
-            .await;
+            let nic = &self.nic;
+            let _disarm = DisarmOnDrop(nic);
+            let irq_wait = wait_for_device_irq(slot, || {
+                nic.arm_rx_irq();
+                nic.has_rx_pending()
+            });
+            let steer_recv = self.steer_rx.as_mut().map(MetalReceiver::recv);
+            let combined = WaitNetOrSteer {
+                irq_wait,
+                steer_recv,
+                steered_staged: &mut self.steered_staged,
+            };
+            let _ = timeout(budget, combined).await;
+        } else if let Some(ref mut rx) = self.steer_rx {
+            if let Ok(Some(frame)) = timeout(budget.min(self.poll_fallback_interval), rx.recv()).await
+            {
+                self.steered_staged = Some(frame);
+            }
         } else {
             sleep(budget.min(self.poll_fallback_interval)).await;
         }
@@ -1512,6 +2062,8 @@ pub struct MetalNetWorkerSpec {
     random_seed: u64,
     poll_fallback_interval: Duration,
     shared_ip: Arc<SharedIpConfig>,
+    shared_steer: Option<Arc<SharedRssSteer>>,
+    steer_tx: Option<MetalSender<Vec<u8>>>,
 }
 
 impl MetalNetWorkerSpec {
@@ -1529,13 +2081,17 @@ impl MetalNetWorkerSpec {
 
     /// Materializes this worker queue into a core-local [`MetalNetStack`].
     pub fn into_stack<'a>(self) -> MetalNetStack<'a> {
-        MetalNetStack::new_secondary(
+        let mut stack = MetalNetStack::new_secondary(
             self.nic,
             self.irq_slot,
             self.random_seed,
             self.poll_fallback_interval,
             self.shared_ip,
-        )
+        );
+        if let (Some(shared_steer), Some(steer_tx)) = (self.shared_steer, self.steer_tx) {
+            stack.attach_worker_steer(shared_steer, steer_tx);
+        }
+        stack
     }
 }
 
@@ -1550,6 +2106,8 @@ pub struct MetalNetPool<'a> {
     pub workers: Vec<MetalNetWorkerSpec>,
     /// Lock-free IPv4 lease broadcast shared between `primary` and all `workers`.
     pub shared_ip: Arc<SharedIpConfig>,
+    /// Optional lock-free RSS steering filter shared between `primary` and all `workers`.
+    pub shared_rss_steer: Option<Arc<SharedRssSteer>>,
 }
 
 impl<'a> MetalNetPool<'a> {
@@ -1559,7 +2117,8 @@ impl<'a> MetalNetPool<'a> {
     /// On single-queue hardware (`sq-shared-bsp` / `sq-dedicated-io`), `workers`
     /// is empty with zero overhead; on multi-queue RSS hardware (`mq-per-core` /
     /// `poll-mode`), each secondary NIC queue is paired 1-to-1 with its resolved
-    /// MSI-X IRQ slot and a distinct per-queue TCP ISN RNG seed.
+    /// MSI-X IRQ slot, a distinct per-queue TCP ISN RNG seed, and optional
+    /// cross-core RSS frame steering to Core 0 when `base_config.rss_steer` is set.
     pub fn from_devices<P, E>(
         primary_nic: P,
         extra_nics: E,
@@ -1579,14 +2138,26 @@ impl<'a> MetalNetPool<'a> {
             .unwrap_or(base_config.irq_slot);
         let mut primary_cfg = base_config;
         primary_cfg.irq_slot = primary_slot;
-        let primary = MetalNetStack::new_primary_with_shared_ip(
+        let mut primary = MetalNetStack::new_primary_with_shared_ip(
             primary_nic.into(),
             primary_cfg,
             Some(Arc::clone(&shared_ip)),
         );
 
-        let mut workers = Vec::new();
-        for (idx, nic) in extra_nics.into_iter().enumerate() {
+        let extra_vec: Vec<MetalNetSmoltcp> = extra_nics.into_iter().map(Into::into).collect();
+        let (shared_rss_steer, steer_tx) = if !extra_vec.is_empty()
+            && let Some(steer_cfg) = base_config.rss_steer
+        {
+            let shared_steer = Arc::new(SharedRssSteer::new(steer_cfg));
+            let (tx, rx) = metal_channel::<Vec<u8>>(RSS_STEER_QUEUE_CAP);
+            primary.attach_primary_steer(Arc::clone(&shared_steer), rx);
+            (Some(shared_steer), Some(tx))
+        } else {
+            (None, None)
+        };
+
+        let mut workers = Vec::with_capacity(extra_vec.len());
+        for (idx, nic) in extra_vec.into_iter().enumerate() {
             let queue_num = idx + 1;
             let irq_slot = topology
                 .net_irq_slots
@@ -1598,11 +2169,13 @@ impl<'a> MetalNetPool<'a> {
                 .random_seed
                 .wrapping_add((queue_num as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
             workers.push(MetalNetWorkerSpec {
-                nic: nic.into(),
+                nic,
                 irq_slot,
                 random_seed: worker_seed,
                 poll_fallback_interval: base_config.poll_fallback_interval,
                 shared_ip: Arc::clone(&shared_ip),
+                shared_steer: shared_rss_steer.as_ref().map(Arc::clone),
+                steer_tx: steer_tx.clone(),
             });
         }
 
@@ -1610,6 +2183,7 @@ impl<'a> MetalNetPool<'a> {
             primary,
             workers,
             shared_ip,
+            shared_rss_steer,
         }
     }
 
