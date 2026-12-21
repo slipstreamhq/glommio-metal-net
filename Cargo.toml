@@ -34,7 +34,7 @@ h3   = ["quic"]
 [dependencies]
 bytes = { version = "1", default-features = false, optional = true }
 ed25519-dalek = { version = "2", default-features = false, features = ["zeroize"], optional = true }
-glommio-metal-drivers = { git = "https://github.com/slipstreamhq/glommio-metal-drivers.git", rev = "9c4592b", default-features = false }
+glommio-metal-drivers = { git = "https://github.com/slipstreamhq/glommio-metal-drivers.git", rev = "a1d4652", default-features = false }
 glommio-metal-hal = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "61eee39", default-features = false, features = ["alloc"] }
 glommio-metal-runtime = { git = "https://github.com/slipstreamhq/glommio-metal-runtime.git", rev = "b1ea149", default-features = false, optional = true }
 quic-core = { git = "https://github.com/slipstreamhq/quic-core.git", rev = "feb76d0", default-features = false, features = ["h3"], optional = true }
