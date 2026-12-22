@@ -10,20 +10,23 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::{collections::BTreeMap, format, string::String, sync::Arc};
-use core::{fmt, time::Duration};
+use alloc::{collections::BTreeMap, format, string::String};
+use core::time::Duration;
 
 use cloud_auth_core::{
-    AuthClock, AuthHttpClient, AuthHttpRequest, AuthHttpResponse, AwsCredentialsClient,
-    HttpMethod as AuthHttpMethod,
+    AuthClock, AuthHttpClient, AuthHttpRequest, AuthHttpResponse, HttpMethod as AuthHttpMethod,
 };
 use glommio_metal_runtime::sleep;
-use s3_core::{
-    ObjectStoreError, ResolvedS3Credentials, S3Clock, S3CredentialsProvider, S3HttpClient,
-    S3HttpRequest, S3HttpResponse, S3TokenRefresher,
+pub use s3_core::cloud_auth::{
+    AwsTokenRefresher, aws_credentials_reader_to_s3_provider, aws_credentials_to_s3_provider,
 };
+use s3_core::{ObjectStoreError, S3Clock, S3HttpClient, S3HttpRequest, S3HttpResponse};
 
 use crate::http_client::{HttpClientError, MetalHttpClient, MetalHttpRequest, MetalWallClock};
+
+/// Reactive [`s3_core::S3TokenRefresher`] backed by [`cloud_auth_core::AwsCredentialsClient`]
+/// (backwards-compatible alias for [`s3_core::cloud_auth::AwsTokenRefresher`]).
+pub type MetalAwsTokenRefresher<H, C = MetalWallClock> = AwsTokenRefresher<H, C>;
 
 impl AuthClock for MetalWallClock {
     #[inline]
@@ -113,56 +116,6 @@ pub fn map_http_client_error(err: HttpClientError) -> ObjectStoreError {
         | HttpClientError::ConnectFailed(msg)
         | HttpClientError::Io(msg) => ObjectStoreError::Transient(msg),
         HttpClientError::TlsError(msg) => ObjectStoreError::Io(format!("TLS error: {msg}")),
-    }
-}
-
-/// Bridges an [`AwsCredentialsClient`]'s lock-fast credential reader directly
-/// into an [`S3CredentialsProvider`] suitable for [`s3_core::S3CoreConfig::with_provider`].
-#[must_use]
-pub fn aws_credentials_to_s3_provider<H, C>(
-    client: &AwsCredentialsClient<H, C>,
-) -> S3CredentialsProvider
-where
-    H: AuthHttpClient,
-    C: AuthClock + Clone + fmt::Debug + 'static,
-{
-    let reader = client.credentials_reader();
-    Arc::new(move || {
-        let creds = reader()?;
-        let mut resolved = ResolvedS3Credentials::new(
-            creds.access_key_id.clone(),
-            creds.secret_access_key.clone(),
-        );
-        if let Some(ref tok) = creds.session_token {
-            resolved = resolved.with_session_token(tok.clone());
-        }
-        Ok(resolved)
-    })
-}
-
-/// Reactive [`S3TokenRefresher`] backed by an [`AwsCredentialsClient`] so
-/// `S3Client` automatically re-fetches IMDSv2 / STS credentials if S3 responds
-/// with `ExpiredToken`.
-#[derive(Clone, Debug)]
-pub struct MetalAwsTokenRefresher<H, C = MetalWallClock> {
-    client: AwsCredentialsClient<H, C>,
-}
-
-impl<H, C> MetalAwsTokenRefresher<H, C> {
-    /// Wraps `client` as an [`S3TokenRefresher`].
-    #[must_use]
-    pub const fn new(client: AwsCredentialsClient<H, C>) -> Self {
-        Self { client }
-    }
-}
-
-impl<H, C> S3TokenRefresher for MetalAwsTokenRefresher<H, C>
-where
-    H: AuthHttpClient + fmt::Debug + 'static,
-    C: AuthClock + Clone + fmt::Debug + 'static,
-{
-    async fn refresh_expired_token(&self) -> bool {
-        self.client.refresh_now().await.is_ok()
     }
 }
 

@@ -1,6 +1,6 @@
 //! Pure-Rust `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]` outbound HTTP/1.1,
-//! TLS 1.3 HTTPS, and RFC 1035 UDP DNS A-record client over [`MetalNetStack`]
-//! and [`MetalTlsClientSession`].
+//! TLS 1.3 HTTPS, and RFC 1035 UDP DNS A-record client over [`MetalNetStack`],
+//! [`MetalDnsResolver`], and [`MetalClientStream`].
 //!
 //! Designed for bare-metal Glommio unikernels talking to EC2 IMDSv2
 //! (`http://169.254.169.254`), Amazon S3 (`https://s3.<region>.amazonaws.com`),
@@ -23,7 +23,6 @@ use alloc::{
     rc::Rc,
     string::{String, ToString},
     sync::Arc,
-    vec,
     vec::Vec,
 };
 use core::{
@@ -33,18 +32,17 @@ use core::{
     time::Duration,
 };
 
-use glommio_metal_runtime::{current_executor_id, now, sleep, yield_now};
+use glommio_metal_runtime::{current_executor_id, now};
 use rustls::{ClientConfig, time_provider::TimeProvider};
 use rustls_pki_types::{ServerName, UnixTime};
-use smoltcp::{
-    iface::SocketHandle,
-    socket::tcp::{self, State as TcpState},
-    wire::{IpAddress, IpEndpoint, Ipv4Address},
-};
+use smoltcp::wire::Ipv4Address;
 
 use crate::{
-    net_stack::{MetalNetStack, MetalUdpSocket, configure_low_latency_tcp},
-    tls::{MetalTlsClientSession, fill_metal_random},
+    net_stack::MetalNetStack,
+    tcp_client::{
+        AWS_VPC_DNS_SERVER, MetalClientStream, MetalDnsResolver, MetalNetError, MetalTcpStream,
+        decode_dns_a_answer, encode_dns_query_bytes, parse_ipv4_address,
+    },
 };
 
 /// Maximum HTTP response header section size permitted (`64 KiB`).
@@ -57,14 +55,8 @@ pub const DEFAULT_HTTP_CLIENT_TCP_RX_BYTES: usize = 64 * 1024;
 pub const DEFAULT_HTTP_CLIENT_TCP_TX_BYTES: usize = 64 * 1024;
 
 /// Link-local AWS AmazonProvidedDNS IPv4 address reachable from EC2 VPC instances.
-pub const AWS_VPC_LINK_LOCAL_DNS: Ipv4Address = Ipv4Address::new(169, 254, 169, 253);
+pub const AWS_VPC_LINK_LOCAL_DNS: Ipv4Address = AWS_VPC_DNS_SERVER;
 
-const DNS_PORT: u16 = 53;
-const DNS_RETRY_INTERVAL: Duration = Duration::from_millis(250);
-const MIN_DNS_TTL_SECS: u64 = 10;
-const MAX_DNS_TTL_SECS: u64 = 300;
-const MAX_DNS_CACHE_ENTRIES: usize = 64;
-const MAX_DNS_POINTER_JUMPS: usize = 16;
 const MAX_INTERIM_RESPONSES: usize = 4;
 
 /// Errors returned by [`MetalHttpClient`], [`ParsedUrl`], HTTP/1.1 decoding, or DNS resolution.
@@ -391,7 +383,7 @@ impl ParsedUrl {
         }
 
         let host = host_raw.to_ascii_lowercase();
-        let ipv4 = parse_ipv4_literal(&host);
+        let ipv4 = parse_ipv4_address(&host);
         let port = port_opt.unwrap_or(default_port);
         let host_header = if port == default_port {
             host.clone()
@@ -415,22 +407,6 @@ impl ParsedUrl {
             target,
         })
     }
-}
-
-fn parse_ipv4_literal(host: &str) -> Option<Ipv4Address> {
-    let mut octets = [0u8; 4];
-    let mut parts = host.split('.');
-    for slot in &mut octets {
-        let seg = parts.next()?;
-        if seg.is_empty() || (seg.len() > 1 && seg.starts_with('0')) {
-            return None;
-        }
-        *slot = seg.parse::<u8>().ok()?;
-    }
-    if parts.next().is_some() {
-        return None;
-    }
-    Some(Ipv4Address::from_octets(octets))
 }
 
 // ---------------------------------------------------------------------------
@@ -968,8 +944,22 @@ fn parse_response_head(
 }
 
 // ---------------------------------------------------------------------------
-// Minimal RFC 1035 UDP DNS A-Record Codec
+// RFC 1035 UDP DNS A-Record Codec (delegated to `tcp_client`)
 // ---------------------------------------------------------------------------
+
+fn map_metal_net_err(err: MetalNetError) -> HttpClientError {
+    match err {
+        MetalNetError::DnsFailed(msg) => HttpClientError::DnsFailed(msg),
+        MetalNetError::ConnectFailed(msg) => HttpClientError::ConnectFailed(msg),
+        MetalNetError::TlsError(msg) => HttpClientError::TlsError(msg),
+        MetalNetError::Timeout => HttpClientError::Timeout,
+        MetalNetError::UnexpectedEof => {
+            HttpClientError::MalformedResponse(String::from("unexpected EOF from remote peer"))
+        }
+        MetalNetError::Closed => HttpClientError::Io(String::from("stream closed")),
+        MetalNetError::Io(msg) => HttpClientError::Io(msg),
+    }
+}
 
 /// Decoded IPv4 A-record answer returned by [`decode_dns_a_response`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -982,38 +972,7 @@ pub struct DnsAnswer {
 
 /// Encodes a standard recursion-desired RFC 1035 UDP DNS `IN A` query for `host`.
 pub fn encode_dns_a_query(host: &str, tx_id: u16) -> Result<Vec<u8>, HttpClientError> {
-    let trimmed = host.trim_end_matches('.');
-    if trimmed.is_empty() || trimmed.len() > 253 {
-        return Err(HttpClientError::DnsFailed(format!(
-            "invalid DNS hostname length `{host}`"
-        )));
-    }
-    let mut pkt = Vec::with_capacity(12 + trimmed.len() + 6);
-    pkt.extend_from_slice(&tx_id.to_be_bytes());
-    pkt.extend_from_slice(&0x0100u16.to_be_bytes()); // Standard query, RD=1
-    pkt.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT = 1
-    pkt.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT = 0
-    pkt.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT = 0
-    pkt.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT = 0
-
-    for label in trimmed.split('.') {
-        if label.is_empty()
-            || label.len() > 63
-            || !label
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
-            return Err(HttpClientError::DnsFailed(format!(
-                "invalid DNS label `{label}` in `{host}`"
-            )));
-        }
-        pkt.push(label.len() as u8);
-        pkt.extend_from_slice(label.as_bytes());
-    }
-    pkt.push(0); // Root label
-    pkt.extend_from_slice(&1u16.to_be_bytes()); // QTYPE = A
-    pkt.extend_from_slice(&1u16.to_be_bytes()); // QCLASS = IN
-    Ok(pkt)
+    encode_dns_query_bytes(host, tx_id).map_err(map_metal_net_err)
 }
 
 /// Decodes a UDP RFC 1035 DNS response matching `expected_tx_id`, returning the
@@ -1022,134 +981,13 @@ pub fn decode_dns_a_response(
     pkt: &[u8],
     expected_tx_id: u16,
 ) -> Result<DnsAnswer, HttpClientError> {
-    if pkt.len() < 12 {
-        return Err(HttpClientError::DnsFailed(String::from(
-            "DNS response shorter than 12-byte header",
-        )));
-    }
-    let tx_id = u16::from_be_bytes([pkt[0], pkt[1]]);
-    if tx_id != expected_tx_id {
-        return Err(HttpClientError::DnsFailed(String::from(
-            "DNS response transaction ID mismatch",
-        )));
-    }
-    let flags = u16::from_be_bytes([pkt[2], pkt[3]]);
-    if (flags & 0x8000) == 0 {
-        return Err(HttpClientError::DnsFailed(String::from(
-            "DNS packet is not a response (QR=0)",
-        )));
-    }
-    let rcode = flags & 0x000F;
-    if rcode != 0 {
-        return Err(HttpClientError::DnsFailed(format!(
-            "DNS server returned error RCODE={rcode}"
-        )));
-    }
-    if (flags & 0x0200) != 0 {
-        return Err(HttpClientError::DnsFailed(String::from(
-            "DNS response truncated (TC=1)",
-        )));
-    }
-
-    let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
-    let ancount = u16::from_be_bytes([pkt[6], pkt[7]]) as usize;
-
-    let mut off = 12usize;
-    for _ in 0..qdcount {
-        off = skip_dns_name(pkt, off)?;
-        if off + 4 > pkt.len() {
-            return Err(HttpClientError::DnsFailed(String::from(
-                "truncated DNS question",
-            )));
-        }
-        off += 4;
-    }
-
-    for _ in 0..ancount {
-        off = skip_dns_name(pkt, off)?;
-        if off + 10 > pkt.len() {
-            return Err(HttpClientError::DnsFailed(String::from(
-                "truncated DNS answer header",
-            )));
-        }
-        let rtype = u16::from_be_bytes([pkt[off], pkt[off + 1]]);
-        let rclass = u16::from_be_bytes([pkt[off + 2], pkt[off + 3]]);
-        let ttl = u32::from_be_bytes([pkt[off + 4], pkt[off + 5], pkt[off + 6], pkt[off + 7]]);
-        let rdlen = u16::from_be_bytes([pkt[off + 8], pkt[off + 9]]) as usize;
-        off += 10;
-        if off + rdlen > pkt.len() {
-            return Err(HttpClientError::DnsFailed(String::from(
-                "truncated DNS answer rdata",
-            )));
-        }
-        if rtype == 1 && rclass == 1 && rdlen == 4 {
-            let ip = Ipv4Address::from_octets([pkt[off], pkt[off + 1], pkt[off + 2], pkt[off + 3]]);
-            return Ok(DnsAnswer { ip, ttl_secs: ttl });
-        }
-        off += rdlen;
-    }
-
-    Err(HttpClientError::DnsFailed(String::from(
-        "DNS response contained no IPv4 A record",
-    )))
-}
-
-fn skip_dns_name(pkt: &[u8], start: usize) -> Result<usize, HttpClientError> {
-    let mut cur = start;
-    let mut jumped = false;
-    let mut after_first_ptr = 0usize;
-    let mut jumps = 0usize;
-
-    loop {
-        let Some(&len) = pkt.get(cur) else {
-            return Err(HttpClientError::DnsFailed(String::from(
-                "unexpected EOF while skipping DNS name",
-            )));
-        };
-        if len == 0 {
-            return Ok(if jumped { after_first_ptr } else { cur + 1 });
-        }
-        if (len & 0xC0) == 0xC0 {
-            let Some(&lo) = pkt.get(cur + 1) else {
-                return Err(HttpClientError::DnsFailed(String::from(
-                    "truncated DNS compression pointer",
-                )));
-            };
-            jumps += 1;
-            if jumps > MAX_DNS_POINTER_JUMPS {
-                return Err(HttpClientError::DnsFailed(String::from(
-                    "DNS compression pointer loop detected",
-                )));
-            }
-            if !jumped {
-                after_first_ptr = cur + 2;
-                jumped = true;
-            }
-            let target = ((usize::from(len & 0x3F)) << 8) | usize::from(lo);
-            if target >= pkt.len() {
-                return Err(HttpClientError::DnsFailed(String::from(
-                    "DNS compression pointer out of bounds",
-                )));
-            }
-            cur = target;
-        } else if (len & 0xC0) == 0 {
-            let next = cur + 1 + usize::from(len);
-            if next > pkt.len() {
-                return Err(HttpClientError::DnsFailed(String::from(
-                    "DNS label extends past packet end",
-                )));
-            }
-            cur = next;
-        } else {
-            return Err(HttpClientError::DnsFailed(String::from(
-                "reserved DNS label flags",
-            )));
-        }
-    }
+    decode_dns_a_answer(pkt, expected_tx_id)
+        .map(|(ip, ttl_secs)| DnsAnswer { ip, ttl_secs })
+        .map_err(map_metal_net_err)
 }
 
 // ---------------------------------------------------------------------------
-// Async Bare-Metal HTTP/1.1 + TLS 1.3 Client over MetalNetStack
+// Async Bare-Metal HTTP/1.1 + TLS 1.3 Client over `MetalDnsResolver` & `MetalClientStream`
 // ---------------------------------------------------------------------------
 
 /// Configuration for [`MetalHttpClient`].
@@ -1222,39 +1060,17 @@ impl MetalHttpClientConfig {
     }
 }
 
-struct DnsCacheEntry {
-    ip: Ipv4Address,
-    expires_at_ns: u64,
-}
-
-struct HttpClientState {
-    next_ephemeral_port: u16,
-    dns_cache: BTreeMap<String, DnsCacheEntry>,
-}
-
-/// RAII guard guaranteeing that temporary TCP or UDP client sockets are always
-/// removed from `MetalNetStack`'s `SocketSet`, even when an async request future
-/// is dropped or cancelled mid-flight.
-struct SocketRemoveGuard {
-    stack: Rc<RefCell<MetalNetStack<'static>>>,
-    handle: SocketHandle,
-    abort_tcp: bool,
-}
-
-impl Drop for SocketRemoveGuard {
-    fn drop(&mut self) {
-        if let Ok(mut st) = self.stack.try_borrow_mut() {
-            if self.abort_tcp {
-                let sock = st.sockets_mut().get_mut::<tcp::Socket<'_>>(self.handle);
-                sock.abort();
-            }
-            let _ = st.sockets_mut().remove(self.handle);
-        }
+fn remaining_timeout(deadline_ns: u64) -> Result<Duration, HttpClientError> {
+    let cur = now().as_nanos();
+    if cur >= deadline_ns {
+        return Err(HttpClientError::Timeout);
     }
+    Ok(Duration::from_nanos(deadline_ns - cur))
 }
 
 /// Core-local (`!Send`) pure-Rust `#![no_std]` HTTP/1.1 + TLS 1.3 outbound
-/// client backed by a shared [`MetalNetStack`].
+/// client backed by a shared [`MetalNetStack`], composing [`MetalDnsResolver`]
+/// and [`MetalClientStream`].
 ///
 /// Cloning is cheap (bumps `Rc` refcounts) and shares the same network stack,
 /// ephemeral port counter, and TTL-bounded DNS cache. Never holds a `RefMut`
@@ -1262,9 +1078,8 @@ impl Drop for SocketRemoveGuard {
 /// outbound requests coexist safely on the same core.
 #[derive(Clone)]
 pub struct MetalHttpClient {
-    stack: Rc<RefCell<MetalNetStack<'static>>>,
+    resolver: MetalDnsResolver,
     config: MetalHttpClientConfig,
-    state: Rc<RefCell<HttpClientState>>,
 }
 
 impl fmt::Debug for MetalHttpClient {
@@ -1279,68 +1094,28 @@ impl MetalHttpClient {
     /// Creates a new [`MetalHttpClient`] sharing `stack` with `config`.
     #[must_use]
     pub fn new(stack: Rc<RefCell<MetalNetStack<'static>>>, config: MetalHttpClientConfig) -> Self {
-        let mut seed_bytes = [0u8; 2];
-        fill_metal_random(&mut seed_bytes);
-        let start_port = 49_152u16 + (u16::from_le_bytes(seed_bytes) % 16_000);
-        Self {
-            stack,
-            config,
-            state: Rc::new(RefCell::new(HttpClientState {
-                next_ephemeral_port: start_port,
-                dns_cache: BTreeMap::new(),
-            })),
-        }
+        let resolver = MetalDnsResolver::new(stack, config.dns_server);
+        Self { resolver, config }
     }
 
     /// Borrows the underlying shared [`MetalNetStack`] handle.
     #[inline]
     #[must_use]
     pub const fn stack(&self) -> &Rc<RefCell<MetalNetStack<'static>>> {
-        &self.stack
+        self.resolver.stack()
+    }
+
+    /// Borrows the underlying [`MetalDnsResolver`].
+    #[inline]
+    #[must_use]
+    pub const fn resolver(&self) -> &MetalDnsResolver {
+        &self.resolver
     }
 
     /// Inserts a static hostname-to-IPv4 mapping into the client's DNS cache
     /// for `ttl` (useful for tests or air-gapped cluster peers).
     pub fn insert_dns_override(&self, host: &str, ip: Ipv4Address, ttl: Duration) {
-        let expires_at_ns = now()
-            .as_nanos()
-            .saturating_add(u64::try_from(ttl.as_nanos()).unwrap_or(u64::MAX));
-        let mut st = self.state.borrow_mut();
-        if st.dns_cache.len() >= MAX_DNS_CACHE_ENTRIES {
-            st.dns_cache.clear();
-        }
-        st.dns_cache.insert(
-            host.to_ascii_lowercase(),
-            DnsCacheEntry { ip, expires_at_ns },
-        );
-    }
-
-    fn alloc_ephemeral_port(&self) -> u16 {
-        let mut st = self.state.borrow_mut();
-        let port = st.next_ephemeral_port;
-        st.next_ephemeral_port = if port == 65_535 { 49_152 } else { port + 1 };
-        port
-    }
-
-    async fn wait_for_ipv4(&self, deadline_ns: u64) -> Result<(), HttpClientError> {
-        loop {
-            let ready = {
-                let mut st = self.stack.borrow_mut();
-                st.poll();
-                st.leased_ip().is_some()
-            };
-            if ready {
-                return Ok(());
-            }
-            let cur = now().as_nanos();
-            if cur >= deadline_ns {
-                return Err(HttpClientError::ConnectFailed(String::from(
-                    "network stack did not acquire an IPv4 address before timeout",
-                )));
-            }
-            let rem_ns = deadline_ns.saturating_sub(cur);
-            sleep(Duration::from_nanos(rem_ns).min(Duration::from_millis(5))).await;
-        }
+        self.resolver.insert_override(host, ip, ttl);
     }
 
     /// Resolves `host` to an IPv4 address using literal parsing, the client's
@@ -1350,111 +1125,11 @@ impl MetalHttpClient {
         host: &str,
         deadline_ns: u64,
     ) -> Result<Ipv4Address, HttpClientError> {
-        let lower = host.to_ascii_lowercase();
-        if let Some(ip) = parse_ipv4_literal(&lower) {
-            return Ok(ip);
-        }
-
-        let cur_ns = now().as_nanos();
-        if let Some(entry) = self.state.borrow().dns_cache.get(&lower)
-            && cur_ns < entry.expires_at_ns
-        {
-            return Ok(entry.ip);
-        }
-
-        self.wait_for_ipv4(deadline_ns).await?;
-
-        let dns_server = self
-            .config
-            .dns_server
-            .or_else(|| self.stack.borrow().dns_server())
-            .unwrap_or(AWS_VPC_LINK_LOCAL_DNS);
-
-        let mut id_bytes = [0u8; 2];
-        fill_metal_random(&mut id_bytes);
-        let tx_id = u16::from_be_bytes(id_bytes);
-        let query = encode_dns_a_query(&lower, tx_id)?;
-
-        let local_port = self.alloc_ephemeral_port();
-        let udp_sock = {
-            let mut st = self.stack.borrow_mut();
-            MetalUdpSocket::bind(st.sockets_mut(), local_port, 4, 2).map_err(|err| {
-                HttpClientError::DnsFailed(format!("failed to bind ephemeral UDP socket: {err:?}"))
-            })?
-        };
-        let mut udp_sock = udp_sock;
-        let _guard = SocketRemoveGuard {
-            stack: Rc::clone(&self.stack),
-            handle: udp_sock.handle(),
-            abort_tcp: false,
-        };
-
-        let dest = IpEndpoint::new(IpAddress::Ipv4(dns_server), DNS_PORT);
-        let mut next_send_ns = 0u64;
-        let retry_ns = u64::try_from(DNS_RETRY_INTERVAL.as_nanos()).unwrap_or(250_000_000);
-
-        loop {
-            let cur = now().as_nanos();
-            if cur >= deadline_ns {
-                return Err(HttpClientError::Timeout);
-            }
-
-            let answer = {
-                let mut st = self.stack.borrow_mut();
-                if cur >= next_send_ns {
-                    let _ = udp_sock.try_send(st.sockets_mut(), dest, &query);
-                    next_send_ns = cur.saturating_add(retry_ns);
-                }
-                st.poll();
-                let mut found: Option<Result<DnsAnswer, HttpClientError>> = None;
-                while let Some(res) =
-                    udp_sock.try_recv_in_place(st.sockets_mut(), |payload, remote| {
-                        if remote.port != DNS_PORT {
-                            return None;
-                        }
-                        match decode_dns_a_response(payload, tx_id) {
-                            Ok(ans) => Some(Ok(ans)),
-                            Err(HttpClientError::DnsFailed(ref m))
-                                if m.contains("transaction ID mismatch") =>
-                            {
-                                None
-                            }
-                            Err(e) => Some(Err(e)),
-                        }
-                    })
-                {
-                    if let Some(decoded) = res {
-                        found = Some(decoded);
-                        break;
-                    }
-                }
-                st.flush_egress();
-                found
-            };
-
-            if let Some(res) = answer {
-                let ans = res?;
-                let ttl_secs = u64::from(ans.ttl_secs).clamp(MIN_DNS_TTL_SECS, MAX_DNS_TTL_SECS);
-                let expires_at_ns = now()
-                    .as_nanos()
-                    .saturating_add(ttl_secs.saturating_mul(1_000_000_000));
-                let mut st = self.state.borrow_mut();
-                if st.dns_cache.len() >= MAX_DNS_CACHE_ENTRIES {
-                    st.dns_cache.clear();
-                }
-                st.dns_cache.insert(
-                    lower,
-                    DnsCacheEntry {
-                        ip: ans.ip,
-                        expires_at_ns,
-                    },
-                );
-                return Ok(ans.ip);
-            }
-
-            let rem_ns = deadline_ns.saturating_sub(now().as_nanos());
-            sleep(Duration::from_nanos(rem_ns).min(Duration::from_millis(2))).await;
-        }
+        let rem = remaining_timeout(deadline_ns)?;
+        self.resolver
+            .resolve_ipv4(host, rem)
+            .await
+            .map_err(map_metal_net_err)
     }
 
     /// Sends one outbound HTTP/1.1 (or TLS 1.3 HTTPS) request without following
@@ -1463,7 +1138,7 @@ impl MetalHttpClient {
         let parsed = ParsedUrl::parse(&req.url)?;
         let wire_req = encode_http1_request(&req.method, &parsed, &req.headers, &req.body)?;
 
-        let mut tls_session = if parsed.is_https {
+        let tls_sni = if parsed.is_https {
             let tls_cfg = self.config.tls_config.as_ref().ok_or_else(|| {
                 HttpClientError::TlsError(String::from(
                     "https:// request attempted without a configured TLS ClientConfig",
@@ -1472,10 +1147,7 @@ impl MetalHttpClient {
             let server_name = ServerName::try_from(parsed.host.clone()).map_err(|_| {
                 HttpClientError::InvalidUrl(format!("invalid TLS SNI host `{}`", parsed.host))
             })?;
-            Some(
-                MetalTlsClientSession::new(Arc::clone(tls_cfg), server_name)
-                    .map_err(|e| HttpClientError::TlsError(format!("{e}")))?,
-            )
+            Some((Arc::clone(tls_cfg), server_name))
         } else {
             None
         };
@@ -1484,277 +1156,52 @@ impl MetalHttpClient {
         let timeout_ns = u64::try_from(req.timeout.as_nanos()).unwrap_or(u64::MAX);
         let deadline_ns = start_ns.saturating_add(timeout_ns);
 
-        self.wait_for_ipv4(deadline_ns).await?;
-
         let remote_ip = match parsed.ipv4 {
             Some(ip) => ip,
             None => self.resolve_ipv4(&parsed.host, deadline_ns).await?,
         };
 
-        let local_port = self.alloc_ephemeral_port();
-        let handle = {
-            let mut st = self.stack.borrow_mut();
-            let rx_buf = tcp::SocketBuffer::new(vec![0u8; self.config.tcp_rx_buf_bytes.max(4096)]);
-            let tx_buf = tcp::SocketBuffer::new(vec![0u8; self.config.tcp_tx_buf_bytes.max(4096)]);
-            let mut sock = tcp::Socket::new(rx_buf, tx_buf);
-            configure_low_latency_tcp(&mut sock);
-            let h = st.sockets_mut().add(sock);
-            let (cx, sockets) = st.context_and_sockets_mut();
-            let tcp_sock = sockets.get_mut::<tcp::Socket<'_>>(h);
-            if let Err(err) = tcp_sock.connect(
-                cx,
-                IpEndpoint::new(IpAddress::Ipv4(remote_ip), parsed.port),
-                local_port,
-            ) {
-                let _ = sockets.remove(h);
-                return Err(HttpClientError::ConnectFailed(format!(
-                    "smoltcp TCP connect error: {err:?}"
-                )));
-            }
-            st.flush_egress();
-            h
-        };
-        let _guard = SocketRemoveGuard {
-            stack: Rc::clone(&self.stack),
-            handle,
-            abort_tcp: true,
+        let local_port = self.resolver.alloc_ephemeral_port();
+        let tcp = MetalTcpStream::connect(
+            Rc::clone(self.resolver.stack()),
+            remote_ip,
+            parsed.port,
+            local_port,
+            self.config.tcp_rx_buf_bytes,
+            self.config.tcp_tx_buf_bytes,
+            remaining_timeout(deadline_ns)?,
+        )
+        .await
+        .map_err(map_metal_net_err)?;
+
+        let mut stream = if let Some((tls_cfg, server_name)) = tls_sni {
+            MetalClientStream::Plain(tcp)
+                .upgrade_tls(tls_cfg, server_name, remaining_timeout(deadline_ns)?)
+                .await
+                .map_err(map_metal_net_err)?
+        } else {
+            MetalClientStream::Plain(tcp)
         };
 
-        if let Some(ref mut tls) = tls_session {
-            tls.queue_plaintext(&wire_req);
-        }
+        stream
+            .write_all(&wire_req, Some(remaining_timeout(deadline_ns)?))
+            .await
+            .map_err(map_metal_net_err)?;
 
-        let mut plain_tx_off = 0usize;
         let mut decoder = Http1ResponseDecoder::new(&req.method, req.max_response_bytes);
-        let mut tls_plain_scratch = Vec::<u8>::with_capacity(4096);
         let mut io_buf = [0u8; 4096];
-        let mut connected_once = false;
-
         loop {
-            let cur = now().as_nanos();
-            if cur >= deadline_ns {
-                return Err(HttpClientError::Timeout);
+            let n = stream
+                .read(&mut io_buf, Some(remaining_timeout(deadline_ns)?))
+                .await
+                .map_err(map_metal_net_err)?;
+            if n == 0 {
+                stream.close();
+                return decoder.finish_eof();
             }
-
-            enum StepOutcome {
-                Continue { made_progress: bool },
-                Done(MetalHttpResponse),
-            }
-
-            let step: Result<StepOutcome, HttpClientError> = {
-                let mut st = self.stack.borrow_mut();
-                st.poll();
-
-                let mut made_progress = false;
-                let sock = st.sockets_mut().get_mut::<tcp::Socket<'_>>(handle);
-                let tcp_state = sock.state();
-                if matches!(
-                    tcp_state,
-                    TcpState::Established | TcpState::CloseWait | TcpState::FinWait1
-                ) {
-                    connected_once = true;
-                }
-
-                let mut peer_eof = false;
-                let mut result: Option<Result<StepOutcome, HttpClientError>> = None;
-
-                if let Some(ref mut tls) = tls_session {
-                    if sock.can_recv() {
-                        loop {
-                            let cap = tls.rx_capacity_remaining().min(io_buf.len());
-                            if cap == 0 {
-                                break;
-                            }
-                            match sock.recv_slice(&mut io_buf[..cap]) {
-                                Ok(0) => break,
-                                Ok(n) => {
-                                    made_progress = true;
-                                    tls.feed_ciphertext(&io_buf[..n]);
-                                    tls_plain_scratch.clear();
-                                    match tls.poll(&mut tls_plain_scratch) {
-                                        Ok(poll_st) => {
-                                            if !tls_plain_scratch.is_empty() {
-                                                match decoder.feed(&tls_plain_scratch) {
-                                                    Ok(true) => {
-                                                        tls.queue_close_notify();
-                                                        let _ = tls.poll(&mut tls_plain_scratch);
-                                                        if sock.can_send() {
-                                                            while !tls
-                                                                .pending_ciphertext()
-                                                                .is_empty()
-                                                            {
-                                                                match sock.send_slice(
-                                                                    tls.pending_ciphertext(),
-                                                                ) {
-                                                                    Ok(0) | Err(_) => break,
-                                                                    Ok(n) => {
-                                                                        tls.consume_ciphertext(n)
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
-                                                        sock.close();
-                                                        result = Some(
-                                                            decoder
-                                                                .take_response()
-                                                                .map(StepOutcome::Done),
-                                                        );
-                                                        break;
-                                                    }
-                                                    Ok(false) => {}
-                                                    Err(e) => {
-                                                        result = Some(Err(e));
-                                                        break;
-                                                    }
-                                                }
-                                            }
-                                            if poll_st.peer_closed || poll_st.closed {
-                                                peer_eof = true;
-                                                break;
-                                            }
-                                        }
-                                        Err(e) => {
-                                            result = Some(Err(HttpClientError::TlsError(format!(
-                                                "{e}"
-                                            ))));
-                                            break;
-                                        }
-                                    }
-                                }
-                                Err(_) => break,
-                            }
-                        }
-                    }
-
-                    if result.is_none() && !peer_eof && connected_once {
-                        tls_plain_scratch.clear();
-                        match tls.poll(&mut tls_plain_scratch) {
-                            Ok(poll_st) => {
-                                if !tls_plain_scratch.is_empty() {
-                                    made_progress = true;
-                                    match decoder.feed(&tls_plain_scratch) {
-                                        Ok(true) => {
-                                            tls.queue_close_notify();
-                                            let _ = tls.poll(&mut tls_plain_scratch);
-                                            if sock.can_send() {
-                                                while !tls.pending_ciphertext().is_empty() {
-                                                    match sock.send_slice(tls.pending_ciphertext())
-                                                    {
-                                                        Ok(0) | Err(_) => break,
-                                                        Ok(n) => tls.consume_ciphertext(n),
-                                                    }
-                                                }
-                                            }
-                                            sock.close();
-                                            result = Some(
-                                                decoder.take_response().map(StepOutcome::Done),
-                                            );
-                                        }
-                                        Ok(false) => {}
-                                        Err(e) => {
-                                            result = Some(Err(e));
-                                        }
-                                    }
-                                }
-                                if poll_st.peer_closed || poll_st.closed {
-                                    peer_eof = true;
-                                }
-                            }
-                            Err(e) => {
-                                result = Some(Err(HttpClientError::TlsError(format!("{e}"))));
-                            }
-                        }
-                    }
-
-                    if result.is_none() && sock.can_send() {
-                        while !tls.pending_ciphertext().is_empty() {
-                            match sock.send_slice(tls.pending_ciphertext()) {
-                                Ok(0) => break,
-                                Ok(n) => {
-                                    made_progress = true;
-                                    tls.consume_ciphertext(n);
-                                }
-                                Err(_) => break,
-                            }
-                        }
-                    }
-                } else {
-                    if sock.can_send() && plain_tx_off < wire_req.len() {
-                        while plain_tx_off < wire_req.len() {
-                            match sock.send_slice(&wire_req[plain_tx_off..]) {
-                                Ok(0) => break,
-                                Ok(n) => {
-                                    made_progress = true;
-                                    plain_tx_off += n;
-                                }
-                                Err(_) => break,
-                            }
-                        }
-                    }
-                    if sock.can_recv() {
-                        loop {
-                            match sock.recv_slice(&mut io_buf) {
-                                Ok(0) => break,
-                                Ok(n) => {
-                                    made_progress = true;
-                                    match decoder.feed(&io_buf[..n]) {
-                                        Ok(true) => {
-                                            sock.close();
-                                            result = Some(
-                                                decoder.take_response().map(StepOutcome::Done),
-                                            );
-                                            break;
-                                        }
-                                        Ok(false) => {}
-                                        Err(e) => {
-                                            result = Some(Err(e));
-                                            break;
-                                        }
-                                    }
-                                }
-                                Err(_) => break,
-                            }
-                        }
-                    }
-                }
-
-                let state_after = sock.state();
-                if result.is_none()
-                    && (peer_eof
-                        || matches!(
-                            state_after,
-                            TcpState::CloseWait
-                                | TcpState::Closed
-                                | TcpState::TimeWait
-                                | TcpState::Closing
-                                | TcpState::LastAck
-                        ))
-                {
-                    if !connected_once && state_after == TcpState::Closed {
-                        result = Some(Err(HttpClientError::ConnectFailed(format!(
-                            "TCP connection to {}:{} refused or reset",
-                            remote_ip, parsed.port
-                        ))));
-                    } else if !sock.can_recv() {
-                        sock.close();
-                        result = Some(decoder.finish_eof().map(StepOutcome::Done));
-                    }
-                }
-
-                st.flush_egress();
-                result.unwrap_or(Ok(StepOutcome::Continue { made_progress }))
-            };
-
-            match step? {
-                StepOutcome::Done(resp) => return Ok(resp),
-                StepOutcome::Continue { made_progress } => {
-                    if made_progress {
-                        yield_now().await;
-                    } else {
-                        let rem_ns = deadline_ns.saturating_sub(now().as_nanos());
-                        sleep(Duration::from_nanos(rem_ns).min(Duration::from_millis(1))).await;
-                    }
-                }
+            if decoder.feed(&io_buf[..n])? {
+                stream.close();
+                return decoder.into_response();
             }
         }
     }

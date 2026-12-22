@@ -37,8 +37,8 @@ pub mod tls;
 
 #[cfg(feature = "aws-s3")]
 pub use crate::aws_s3::{
-    MetalAwsTokenRefresher, aws_credentials_to_s3_provider, calibrate_clock_from_response_date,
-    map_http_client_error,
+    AwsTokenRefresher, MetalAwsTokenRefresher, aws_credentials_reader_to_s3_provider,
+    aws_credentials_to_s3_provider, calibrate_clock_from_response_date, map_http_client_error,
 };
 #[cfg(feature = "tls")]
 pub use crate::crypto_hw::{

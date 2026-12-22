@@ -121,8 +121,8 @@ pub struct HttpRequest<'a> {
     pub path: &'a str,
     /// Full HTTP request header block (including request line, without trailing `\r\n\r\n`).
     pub headers_raw: &'a str,
-    /// Request body (UTF-8 decoded).
-    pub body: &'a str,
+    /// Raw request body bytes (binary-safe; use [`Self::body_str`] for UTF-8 text).
+    pub body: &'a [u8],
     /// Whether the client requested HTTP/1.1 persistent keep-alive.
     pub keep_alive: bool,
     /// `true` when received over TLS 1.3 (`HTTPS`/`WSS`).
@@ -135,6 +135,15 @@ pub struct HttpRequest<'a> {
     pub timed_out_connections: u64,
     /// Current count of active upgraded WebSocket clients.
     pub ws_clients: usize,
+}
+
+impl<'a> HttpRequest<'a> {
+    /// Returns [`Self::body`] decoded as UTF-8 if it is valid UTF-8.
+    #[inline]
+    #[must_use]
+    pub fn body_str(&self) -> Option<&'a str> {
+        core::str::from_utf8(self.body).ok()
+    }
 }
 
 /// Generation-checked handle identifying an HTTP connection awaiting an
@@ -686,11 +695,10 @@ impl MetalHttpWsServer {
                             if slot.rx_buf.len() >= total_needed {
                                 let raw = slot.rx_buf.split_to(total_needed).freeze();
                                 let req_head = core::str::from_utf8(&raw[..hdr_end]).unwrap_or("");
-                                let body = if content_len > 0 {
-                                    core::str::from_utf8(&raw[body_start..total_needed])
-                                        .unwrap_or("")
+                                let body: &[u8] = if content_len > 0 {
+                                    &raw[body_start..total_needed]
                                 } else {
-                                    ""
+                                    &[]
                                 };
                                 let req_line = req_head.split("\r\n").next().unwrap_or("");
                                 let mut parts = req_line.split_whitespace();

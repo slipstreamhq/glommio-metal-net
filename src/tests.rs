@@ -1239,3 +1239,156 @@ fn metal_tls_client_session_roundtrip_and_tx_flushed() {
     assert_eq!(s_plain, b"SELECT 42;");
     assert_eq!(c_plain, b"42");
 }
+
+#[cfg(feature = "http")]
+#[test]
+fn http_server_preserves_non_utf8_binary_request_body_losslessly() {
+    use alloc::{vec, vec::Vec};
+    use smoltcp::{
+        iface::{Config, Interface, SocketSet},
+        phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken},
+        socket::tcp,
+        time::Instant,
+        wire::{EthernetAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address},
+    };
+
+    use crate::http_server::{HttpRequest, HttpResponder, HttpServerConfig, MetalHttpWsServer};
+
+    // Minimal in-memory L2 frame loopback pair connecting a client and server smoltcp stack.
+    struct MemPhy {
+        rx: Vec<Vec<u8>>,
+        tx: Vec<Vec<u8>>,
+    }
+    struct MemRx(Vec<u8>);
+    impl RxToken for MemRx {
+        fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
+            f(&self.0)
+        }
+    }
+    struct MemTx<'a>(&'a mut Vec<Vec<u8>>);
+    impl TxToken for MemTx<'_> {
+        fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
+            let mut buf = vec![0u8; len];
+            let r = f(&mut buf);
+            self.0.push(buf);
+            r
+        }
+    }
+    impl Device for MemPhy {
+        type RxToken<'a> = MemRx;
+        type TxToken<'a> = MemTx<'a>;
+        fn receive(&mut self, _: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+            let pkt = self.rx.pop()?;
+            Some((MemRx(pkt), MemTx(&mut self.tx)))
+        }
+        fn transmit(&mut self, _: Instant) -> Option<Self::TxToken<'_>> {
+            Some(MemTx(&mut self.tx))
+        }
+        fn capabilities(&self) -> DeviceCapabilities {
+            let mut caps = DeviceCapabilities::default();
+            caps.medium = Medium::Ethernet;
+            caps.max_transmission_unit = 1500;
+            caps
+        }
+    }
+
+    let mut srv_phy = MemPhy { rx: Vec::new(), tx: Vec::new() };
+    let mut cli_phy = MemPhy { rx: Vec::new(), tx: Vec::new() };
+    let mut srv_iface = Interface::new(
+        Config::new(EthernetAddress([0x02, 0, 0, 0, 0, 1]).into()),
+        &mut srv_phy,
+        Instant::from_millis(0),
+    );
+    srv_iface.update_ip_addrs(|a| {
+        a.push(IpCidr::new(IpAddress::v4(10, 0, 0, 1), 24)).unwrap();
+    });
+    let mut cli_iface = Interface::new(
+        Config::new(EthernetAddress([0x02, 0, 0, 0, 0, 2]).into()),
+        &mut cli_phy,
+        Instant::from_millis(0),
+    );
+    cli_iface.update_ip_addrs(|a| {
+        a.push(IpCidr::new(IpAddress::v4(10, 0, 0, 2), 24)).unwrap();
+    });
+
+    let mut srv_sockets = SocketSet::new(vec![]);
+    let mut cli_sockets = SocketSet::new(vec![]);
+
+    let mut server = MetalHttpWsServer::new(
+        &mut srv_sockets,
+        None,
+        HttpServerConfig {
+            http_port: 8080,
+            http_slots: 2,
+            tls_slots: 0,
+            ..HttpServerConfig::default()
+        },
+    );
+
+    let cli_sock = tcp::Socket::new(
+        tcp::SocketBuffer::new(vec![0u8; 4096]),
+        tcp::SocketBuffer::new(vec![0u8; 4096]),
+    );
+    let cli_h = cli_sockets.add(cli_sock);
+    cli_sockets
+        .get_mut::<tcp::Socket<'_>>(cli_h)
+        .connect(
+            cli_iface.context(),
+            IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::new(10, 0, 0, 1)), 8080),
+            50_000,
+        )
+        .unwrap();
+
+    let binary_payload: &[u8] = &[0xFF, 0xFE, 0x00, 0x80, 0xDE, 0xAD, 0xBE, 0xEF];
+    let mut raw_req = b"POST /bin HTTP/1.1\r\nHost: srv\r\nContent-Length: 8\r\n\r\n".to_vec();
+    raw_req.extend_from_slice(binary_payload);
+    let mut sent = false;
+    let mut observed_body: Option<Vec<u8>> = None;
+    let mut observed_utf8: Option<bool> = None;
+    let mut cli_resp = Vec::new();
+
+    for tick in 0..64i64 {
+        let now = Instant::from_millis(tick * 5);
+        srv_iface.poll(now, &mut srv_phy, &mut srv_sockets);
+        cli_iface.poll(now, &mut cli_phy, &mut cli_sockets);
+
+        {
+            let cs = cli_sockets.get_mut::<tcp::Socket<'_>>(cli_h);
+            if !sent && cs.can_send() {
+                cs.send_slice(&raw_req).unwrap();
+                sent = true;
+            }
+            if cs.can_recv() {
+                let mut buf = [0u8; 512];
+                if let Ok(n) = cs.recv_slice(&mut buf) {
+                    cli_resp.extend_from_slice(&buf[..n]);
+                }
+            }
+        }
+
+        let _ = server.poll(
+            &mut srv_sockets,
+            (tick as u64) * 5,
+            true,
+            |req: HttpRequest<'_>, resp: &mut HttpResponder<'_>| {
+                observed_body = Some(req.body.to_vec());
+                observed_utf8 = Some(req.body_str().is_some());
+                resp.respond("200 OK", "application/octet-stream", req.body, req.keep_alive);
+            },
+            |_, _| {},
+        );
+
+        srv_iface.poll(now, &mut srv_phy, &mut srv_sockets);
+        cli_iface.poll(now, &mut cli_phy, &mut cli_sockets);
+        cli_phy.rx.append(&mut srv_phy.tx);
+        srv_phy.rx.append(&mut cli_phy.tx);
+
+        if !cli_resp.is_empty() && observed_body.is_some() {
+            break;
+        }
+    }
+
+    assert_eq!(observed_body.as_deref(), Some(binary_payload));
+    assert_eq!(observed_utf8, Some(false));
+    assert!(cli_resp.ends_with(binary_payload));
+}
