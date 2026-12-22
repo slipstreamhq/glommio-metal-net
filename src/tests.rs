@@ -1088,3 +1088,154 @@ fn rss_steer_classifies_dhcp_ephemeral_control_udp_and_survives_hostile_fuzz() {
         let _ = shared.should_steer(&buf);
     }
 }
+
+#[cfg(feature = "tcp-client")]
+#[test]
+fn tcp_client_ipv4_and_dns_wire_codec_and_hostile_fuzz() {
+    use alloc::vec::Vec;
+    use smoltcp::wire::Ipv4Address;
+
+    use crate::{
+        MetalNetError, parse_ipv4_address,
+        tcp_client::{decode_dns_a_answer, encode_dns_query_bytes},
+    };
+
+    assert_eq!(parse_ipv4_address("10.0.42.1"), Some(Ipv4Address::new(10, 0, 42, 1)));
+    assert_eq!(parse_ipv4_address("0.0.0.0"), Some(Ipv4Address::new(0, 0, 0, 0)));
+    assert_eq!(parse_ipv4_address("255.255.255.255"), Some(Ipv4Address::new(255, 255, 255, 255)));
+    assert_eq!(parse_ipv4_address("010.0.42.1"), None);
+    assert_eq!(parse_ipv4_address("10.0.42"), None);
+    assert_eq!(parse_ipv4_address("10.0.42.1.2"), None);
+    assert_eq!(parse_ipv4_address("db.internal"), None);
+
+    let q = encode_dns_query_bytes("db.internal", 0x1234).expect("encode DNS query");
+    assert_eq!(&q[0..2], &[0x12, 0x34]);
+    assert_eq!(&q[12..25], b"\x02db\x08internal\x00");
+    assert!(encode_dns_query_bytes("", 1).is_err());
+    assert!(encode_dns_query_bytes("bad host", 1).is_err());
+
+    // Build a valid compressed DNS A response matching tx_id=0x1234 -> 10.0.42.9 TTL=120
+    let mut resp = q.clone();
+    resp[2] = 0x81; // QR=1, RD=1
+    resp[3] = 0x80; // RA=1, RCODE=0
+    resp[7] = 1; // ANCOUNT=1
+    resp.extend_from_slice(&[
+        0xC0, 0x0C, // compression pointer to QNAME at offset 12
+        0x00, 0x01, // TYPE A
+        0x00, 0x01, // CLASS IN
+        0x00, 0x00, 0x00, 120, // TTL 120s
+        0x00, 0x04, // RDLENGTH 4
+        10, 0, 42, 9, // 10.0.42.9
+    ]);
+    assert_eq!(
+        decode_dns_a_answer(&resp, 0x1234),
+        Ok((Ipv4Address::new(10, 0, 42, 9), 120))
+    );
+    assert!(decode_dns_a_answer(&resp, 0x9999).is_err());
+
+    // Hostile self-referencing DNS pointer loop must return Err, never hang/panic.
+    let mut loop_pkt = q;
+    loop_pkt[2] = 0x81;
+    loop_pkt[3] = 0x80;
+    loop_pkt[7] = 1;
+    let ptr_off = loop_pkt.len() as u16;
+    loop_pkt.extend_from_slice(&(0xC000u16 | ptr_off).to_be_bytes());
+    assert!(matches!(
+        decode_dns_a_answer(&loop_pkt, 0x1234),
+        Err(MetalNetError::DnsFailed(_))
+    ));
+
+    // Hostile fuzz: 5,000 random byte slices must never panic.
+    let mut seed = 0xD1B5_4A32_D192_ED03u64;
+    let mut fuzz = Vec::with_capacity(96);
+    for i in 0..5_000usize {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let len = (seed as usize) % 96;
+        fuzz.clear();
+        for j in 0..len {
+            seed = seed.wrapping_mul(2862933555777941757).wrapping_add((i ^ j) as u64 + 1);
+            fuzz.push((seed >> 24) as u8);
+        }
+        let _ = decode_dns_a_answer(&fuzz, 0x1234);
+    }
+}
+
+#[cfg(all(feature = "tls", feature = "tls-client"))]
+#[test]
+fn metal_tls_client_session_roundtrip_and_tx_flushed() {
+    use alloc::{sync::Arc, vec, vec::Vec};
+    use rustls::{ClientConfig, RootCertStore, version::TLS13};
+    use rustls_pki_types::ServerName;
+
+    use crate::tls::{
+        MetalTimeProvider, MetalTlsClientSession, MetalTlsSession, build_tls13_server_config,
+        generate_self_signed_ed25519, metal_crypto_provider, seed_metal_rng,
+    };
+
+    seed_metal_rng(b"glommio-metal-net-client-session-test-2026");
+
+    fn test_unix_secs() -> u64 {
+        1_766_000_000
+    }
+
+    let (cert, key) = generate_self_signed_ed25519("pg.metal.local", &[[10, 0, 42, 1]]);
+    let time_provider = Arc::new(MetalTimeProvider::new(test_unix_secs));
+    let server_cfg = build_tls13_server_config(
+        vec![cert.clone()],
+        key,
+        Arc::clone(&time_provider) as Arc<dyn rustls::time_provider::TimeProvider>,
+    )
+    .expect("server TLS config");
+    let mut server = MetalTlsSession::new(server_cfg).expect("server session");
+
+    let mut roots = RootCertStore::empty();
+    roots.add(cert).expect("add self-signed root");
+    let client_cfg = Arc::new(
+        ClientConfig::builder_with_details(Arc::new(metal_crypto_provider()), time_provider)
+            .with_protocol_versions(&[&TLS13])
+            .expect("TLS 1.3")
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
+    let sni = ServerName::try_from("pg.metal.local").expect("SNI");
+    let mut client = MetalTlsClientSession::new(client_cfg, sni).expect("client session");
+    assert!(client.tx_flushed());
+    assert_eq!(client.pending_plaintext_len(), 0);
+
+    client.queue_plaintext(b"SELECT 42;");
+    assert!(!client.tx_flushed());
+    assert_eq!(client.pending_plaintext_len(), 10);
+
+    let mut c_plain = Vec::new();
+    let mut s_plain = Vec::new();
+    let mut replied = false;
+    for _ in 0..64 {
+        let _ = client.poll(&mut c_plain).expect("client poll");
+        let c_out = client.pending_ciphertext().to_vec();
+        if !c_out.is_empty() {
+            server.feed_ciphertext(&c_out);
+            client.consume_ciphertext(c_out.len());
+        }
+        let s_st = server.poll(&mut s_plain).expect("server poll");
+        if s_st.handshake_complete && !replied && s_plain == b"SELECT 42;" {
+            replied = true;
+            server.queue_plaintext(b"42");
+            server.queue_close_notify();
+            let _ = server.poll(&mut s_plain).expect("server encrypt");
+        }
+        let s_out = server.pending_ciphertext().to_vec();
+        if !s_out.is_empty() {
+            client.feed_ciphertext(&s_out);
+            server.consume_ciphertext(s_out.len());
+        }
+        if c_plain == b"42" && client.tx_flushed() {
+            break;
+        }
+    }
+
+    assert!(client.is_handshake_complete());
+    assert!(client.tx_flushed());
+    assert_eq!(client.pending_plaintext_len(), 0);
+    assert_eq!(s_plain, b"SELECT 42;");
+    assert_eq!(c_plain, b"42");
+}

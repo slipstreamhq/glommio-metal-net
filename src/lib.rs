@@ -28,6 +28,8 @@ pub mod net_smoltcp;
 pub mod net_stack;
 #[cfg(feature = "quic")]
 pub mod quic_net;
+#[cfg(feature = "tcp-client")]
+pub mod tcp_client;
 #[cfg(test)]
 mod tests;
 #[cfg(feature = "tls")]
@@ -72,6 +74,13 @@ pub use crate::net_stack::{
 };
 #[cfg(feature = "quic")]
 pub use crate::quic_net::{MetalQuicBindError, MetalQuicCryptoProvider, MetalQuicEndpoint};
+#[cfg(feature = "tcp-client")]
+pub use crate::tcp_client::{
+    AWS_VPC_DNS_SERVER, DEFAULT_TCP_CLIENT_RX_BYTES, DEFAULT_TCP_CLIENT_TX_BYTES,
+    MetalClientStream, MetalDnsResolver, MetalNetError, MetalTcpStream, parse_ipv4_address,
+};
+#[cfg(all(feature = "tcp-client", feature = "tls-client"))]
+pub use crate::tcp_client::MetalTlsClientStream;
 #[cfg(feature = "tls-client")]
 pub use crate::tls::build_tls13_client_config_webpki;
 #[cfg(feature = "tls")]

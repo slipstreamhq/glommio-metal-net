@@ -1217,6 +1217,12 @@ impl MetalTlsSession {
         }
     }
 
+    /// Returns the number of queued plaintext bytes not yet encrypted.
+    #[inline]
+    pub fn pending_plaintext_len(&self) -> usize {
+        self.plain_tx.len().saturating_sub(self.plain_tx_off)
+    }
+
     /// Returns `true` if no plaintext or ciphertext remains queued for transmission.
     #[inline]
     pub fn tx_flushed(&self) -> bool {
@@ -1491,6 +1497,12 @@ impl MetalTlsClientSession {
             self.tls_tx.clear();
             self.tls_tx_off = 0;
         }
+    }
+
+    /// Returns the number of queued plaintext bytes not yet encrypted.
+    #[inline]
+    pub fn pending_plaintext_len(&self) -> usize {
+        self.plain_tx.len().saturating_sub(self.plain_tx_off)
     }
 
     /// Returns `true` if no plaintext or ciphertext remains queued for transmission.

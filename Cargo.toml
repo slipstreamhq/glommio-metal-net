@@ -38,16 +38,17 @@ tls-client = [
     "dep:sha2",
     "dep:webpki-roots",
 ]
-http-client = ["metal-net", "tls-client"]
+tcp-client = ["metal-net"]
+http-client = ["tcp-client", "tls-client"]
 aws-s3 = ["http-client", "dep:cloud-auth-core", "dep:s3-core"]
 
 [dependencies]
 bytes = { version = "1", default-features = false, optional = true }
 cloud-auth-core = { git = "https://github.com/slipstreamhq/cloud-auth.git", rev = "3e08541", default-features = false, optional = true }
 ed25519-dalek = { version = "2", default-features = false, features = ["zeroize"], optional = true }
-glommio-metal-drivers = { git = "https://github.com/slipstreamhq/glommio-metal-drivers.git", rev = "539a10e", default-features = false }
+glommio-metal-drivers = { git = "https://github.com/slipstreamhq/glommio-metal-drivers.git", rev = "69f3c85", default-features = false }
 glommio-metal-hal = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "9376a62", default-features = false, features = ["alloc"] }
-glommio-metal-runtime = { git = "https://github.com/slipstreamhq/glommio-metal-runtime.git", rev = "60420c8", default-features = false, optional = true }
+glommio-metal-runtime = { git = "https://github.com/slipstreamhq/glommio-metal-runtime.git", rev = "d869a97", default-features = false, optional = true }
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "sha256"], optional = true }
 p384 = { version = "0.13", default-features = false, features = ["ecdsa", "sha384"], optional = true }
 quic-core = { git = "https://github.com/slipstreamhq/quic-core.git", rev = "feb76d0", default-features = false, features = ["h3"], optional = true }
