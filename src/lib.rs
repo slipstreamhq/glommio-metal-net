@@ -30,6 +30,8 @@ pub mod net_stack;
 pub mod quic_net;
 #[cfg(feature = "tcp-client")]
 pub mod tcp_client;
+#[cfg(feature = "metal-net")]
+pub mod tcp_server;
 #[cfg(test)]
 mod tests;
 #[cfg(feature = "tls")]
@@ -82,14 +84,18 @@ pub use crate::tcp_client::{
 };
 #[cfg(all(feature = "tcp-client", feature = "tls-client"))]
 pub use crate::tcp_client::MetalTlsClientStream;
+#[cfg(feature = "metal-net")]
+pub use crate::tcp_server::{MetalStreamServer, StreamPollOutcome, StreamServerConfig};
 #[cfg(feature = "tls-client")]
 pub use crate::tls::build_tls13_client_config_webpki;
 #[cfg(feature = "tls")]
 pub use crate::tls::{
-    MetalTimeProvider, MetalTlsClientSession, MetalTlsSession, TLS13_AES_128_GCM_SHA256,
-    TLS13_CHACHA20_POLY1305_SHA256, TlsPollStatus, build_tls13_client_config_with_roots,
-    build_tls13_server_config, fill_metal_random, generate_self_signed_ed25519,
-    metal_crypto_provider, seed_metal_rng,
+    MetalTimeProvider, MetalTlsClientSession, MetalTlsConfig, MetalTlsSession,
+    TLS13_AES_128_GCM_SHA256, TLS13_CHACHA20_POLY1305_SHA256, TlsPollStatus,
+    build_tls13_client_config_with_roots, build_tls13_mtls_client_config,
+    build_tls13_mtls_server_config, build_tls13_server_config, fill_metal_random,
+    generate_ed25519_ca, generate_self_signed_ed25519, issue_ed25519_leaf_cert,
+    metal_crypto_provider, parse_pem_or_der_certs, parse_pem_or_der_private_key, seed_metal_rng,
 };
 
 #[cfg(feature = "http")]

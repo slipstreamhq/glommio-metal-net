@@ -1457,3 +1457,190 @@ fn rss_steer_ephemeral_port_partitioning_is_bijective_across_cores() {
     assert_eq!(legacy.ephemeral_range_for_core(0), DEFAULT_EPHEMERAL_PORT_RANGE);
     assert_eq!(legacy.target_core(&make_ipv4_frame(6, 5432, 65_500)), Some(0));
 }
+
+#[cfg(feature = "tls")]
+#[test]
+fn no_std_tls13_mtls_handshake_and_rogue_ca_rejection() {
+    use alloc::{sync::Arc, vec, vec::Vec};
+
+    use rustls::RootCertStore;
+    use rustls_pki_types::{PrivateKeyDer, ServerName};
+
+    use crate::tls::{
+        MetalTimeProvider, MetalTlsClientSession, MetalTlsConfig, MetalTlsSession,
+        build_tls13_client_config_with_roots, generate_ed25519_ca, issue_ed25519_leaf_cert,
+        seed_metal_rng,
+    };
+
+    fn fixed_time() -> u64 {
+        1_766_000_000
+    }
+
+    seed_metal_rng(b"metal-mtls-unit-test-seed");
+    let tp: Arc<dyn rustls::time_provider::TimeProvider> = Arc::new(MetalTimeProvider::new(fixed_time));
+
+    let (ca_cert, ca_key) = generate_ed25519_ca("metal-cluster-ca");
+    let (node1_cert, node1_key) = issue_ed25519_leaf_cert(
+        "metal-cluster-ca",
+        &ca_key,
+        "cluster.internal",
+        &[[10, 0, 42, 11]],
+        &[],
+    )
+    .expect("issue node1 cert");
+    let (node2_cert, node2_key) = issue_ed25519_leaf_cert(
+        "metal-cluster-ca",
+        &ca_key,
+        "cluster.internal",
+        &[[10, 0, 42, 12]],
+        &[],
+    )
+    .expect("issue node2 cert");
+
+    let key1_der = match &node1_key {
+        PrivateKeyDer::Pkcs8(k) => k.secret_pkcs8_der().to_vec(),
+        _ => unreachable!(),
+    };
+    let key2_der = match &node2_key {
+        PrivateKeyDer::Pkcs8(k) => k.secret_pkcs8_der().to_vec(),
+        _ => unreachable!(),
+    };
+
+    let cfg1 = MetalTlsConfig::from_pem_or_der_mtls(
+        ca_cert.as_ref(),
+        node1_cert.as_ref(),
+        &key1_der,
+        "cluster.internal",
+        vec![b"cluster-core-mux/1".to_vec()],
+        Arc::clone(&tp),
+    )
+    .expect("node1 mtls config");
+    let cfg2 = MetalTlsConfig::from_pem_or_der_mtls(
+        ca_cert.as_ref(),
+        node2_cert.as_ref(),
+        &key2_der,
+        "cluster.internal",
+        vec![b"cluster-core-mux/1".to_vec()],
+        Arc::clone(&tp),
+    )
+    .expect("node2 mtls config");
+
+    // 1. Valid mutual-TLS handshake between node1 (server) and node2 (client).
+    let mut srv = MetalTlsSession::new(Arc::clone(&cfg1.server_config)).expect("server sess");
+    let mut cli = MetalTlsClientSession::new(
+        Arc::clone(&cfg2.client_config),
+        ServerName::try_from("cluster.internal").unwrap(),
+    )
+    .expect("client sess");
+
+    let mut srv_rx = Vec::new();
+    let mut cli_rx = Vec::new();
+    let mut sent_msg = false;
+
+    for _ in 0..32 {
+        let cs = cli.poll(&mut cli_rx).expect("cli poll");
+        if !cli.pending_ciphertext().is_empty() {
+            let bytes = cli.pending_ciphertext().to_vec();
+            cli.consume_ciphertext(bytes.len());
+            srv.feed_ciphertext(&bytes);
+        }
+        let ss = srv.poll(&mut srv_rx).expect("srv poll");
+        if !srv.pending_ciphertext().is_empty() {
+            let bytes = srv.pending_ciphertext().to_vec();
+            srv.consume_ciphertext(bytes.len());
+            cli.feed_ciphertext(&bytes);
+        }
+        if cs.handshake_complete && ss.handshake_complete && !sent_msg {
+            sent_msg = true;
+            cli.queue_plaintext(b"hello-mtls-raft");
+            srv.queue_plaintext(b"ack-mtls-swim");
+        }
+        if srv_rx == b"hello-mtls-raft" && cli_rx == b"ack-mtls-swim" {
+            break;
+        }
+    }
+    assert_eq!(srv_rx, b"hello-mtls-raft");
+    assert_eq!(cli_rx, b"ack-mtls-swim");
+
+    // 2. Client WITHOUT a client certificate MUST be rejected by mTLS server.
+    let mut roots = RootCertStore::empty();
+    roots.add(ca_cert.clone()).expect("add ca");
+    let no_auth_client_cfg = build_tls13_client_config_with_roots(roots, Arc::clone(&tp)).unwrap();
+    let mut srv_reject = MetalTlsSession::new(Arc::clone(&cfg1.server_config)).unwrap();
+    let mut cli_noauth = MetalTlsClientSession::new(
+        no_auth_client_cfg,
+        ServerName::try_from("cluster.internal").unwrap(),
+    )
+    .unwrap();
+    let mut rejected = false;
+    for _ in 0..24 {
+        let _ = cli_noauth.poll(&mut Vec::new());
+        if !cli_noauth.pending_ciphertext().is_empty() {
+            let bytes = cli_noauth.pending_ciphertext().to_vec();
+            cli_noauth.consume_ciphertext(bytes.len());
+            srv_reject.feed_ciphertext(&bytes);
+        }
+        if srv_reject.poll(&mut Vec::new()).is_err() {
+            rejected = true;
+            break;
+        }
+        if !srv_reject.pending_ciphertext().is_empty() {
+            let bytes = srv_reject.pending_ciphertext().to_vec();
+            srv_reject.consume_ciphertext(bytes.len());
+            cli_noauth.feed_ciphertext(&bytes);
+        }
+    }
+    assert!(rejected, "mTLS server must reject unauthenticated client");
+
+    // 3. Client with certificate signed by a ROGUE CA MUST be rejected.
+    let (rogue_ca, rogue_ca_key) = generate_ed25519_ca("rogue-ca");
+    let (rogue_cert, rogue_key) = issue_ed25519_leaf_cert(
+        "rogue-ca",
+        &rogue_ca_key,
+        "cluster.internal",
+        &[[10, 0, 42, 99]],
+        &[],
+    )
+    .expect("rogue cert");
+    let rogue_key_der = match &rogue_key {
+        PrivateKeyDer::Pkcs8(k) => k.secret_pkcs8_der().to_vec(),
+        _ => unreachable!(),
+    };
+    // Rogue client trusts real CA (so it completes server verification) but presents rogue leaf.
+    let mut real_roots = RootCertStore::empty();
+    real_roots.add(ca_cert).unwrap();
+    let rogue_cli_cfg = crate::tls::build_tls13_mtls_client_config(
+        real_roots,
+        vec![rogue_cert],
+        PrivateKeyDer::Pkcs8(rustls_pki_types::PrivatePkcs8KeyDer::from(rogue_key_der)),
+        vec![b"cluster-core-mux/1".to_vec()],
+        Arc::clone(&tp),
+    )
+    .unwrap();
+    let _ = rogue_ca;
+    let mut srv_rogue = MetalTlsSession::new(Arc::clone(&cfg1.server_config)).unwrap();
+    let mut cli_rogue = MetalTlsClientSession::new(
+        rogue_cli_cfg,
+        ServerName::try_from("cluster.internal").unwrap(),
+    )
+    .unwrap();
+    let mut rogue_rejected = false;
+    for _ in 0..24 {
+        let _ = cli_rogue.poll(&mut Vec::new());
+        if !cli_rogue.pending_ciphertext().is_empty() {
+            let bytes = cli_rogue.pending_ciphertext().to_vec();
+            cli_rogue.consume_ciphertext(bytes.len());
+            srv_rogue.feed_ciphertext(&bytes);
+        }
+        if srv_rogue.poll(&mut Vec::new()).is_err() {
+            rogue_rejected = true;
+            break;
+        }
+        if !srv_rogue.pending_ciphertext().is_empty() {
+            let bytes = srv_rogue.pending_ciphertext().to_vec();
+            srv_rogue.consume_ciphertext(bytes.len());
+            cli_rogue.feed_ciphertext(&bytes);
+        }
+    }
+    assert!(rogue_rejected, "mTLS server must reject rogue CA client cert");
+}

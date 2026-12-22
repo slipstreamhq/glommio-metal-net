@@ -10,8 +10,9 @@ use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::fmt;
 
 use quic_core::{
-    ConnId, Ed25519TlsSigner, PeerAddr, QuicAeadKey, QuicCipherSuite, QuicConfig, QuicConnection,
-    QuicCryptoProvider, QuicEndpoint, QuicError, QuicHeaderProtectionKey,
+    ConnId, Ed25519LeafCertVerifier, Ed25519TlsSigner, PeerAddr, QuicAeadKey, QuicCipherSuite,
+    QuicConfig, QuicConnection, QuicCryptoProvider, QuicEndpoint, QuicError,
+    QuicHeaderProtectionKey, Tls13CertVerifier,
 };
 use smoltcp::{
     iface::SocketSet,
@@ -248,6 +249,85 @@ impl MetalQuicEndpoint {
         .map_err(MetalQuicBindError::Udp)
     }
 
+    /// Binds a dual server + client hardware-accelerated QUIC v1 peer endpoint
+    /// on a single UDP `port` (accepting inbound peer QUIC connections AND
+    /// initiating outbound connections via [`Self::connect`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_peer(
+        sockets: &mut SocketSet<'_>,
+        port: u16,
+        rx_slots: usize,
+        tx_slots: usize,
+        core_id: u8,
+        max_connections: usize,
+        cert_chain_der: Vec<Vec<u8>>,
+        pkcs8_key_der: &[u8],
+        verifier: Arc<dyn Tls13CertVerifier>,
+        alpn_protocols: Vec<Vec<u8>>,
+    ) -> Result<Self, MetalQuicBindError> {
+        let signer = Arc::new(Ed25519TlsSigner::from_pkcs8_der(
+            pkcs8_key_der,
+            cert_chain_der,
+        )?);
+        let mut cfg = QuicConfig::server(
+            Arc::new(MetalQuicCryptoProvider::new()),
+            signer,
+            alpn_protocols,
+        );
+        cfg.client_verifier = Some(verifier);
+        Self::bind_with_config(
+            sockets,
+            port,
+            rx_slots,
+            tx_slots,
+            cfg,
+            core_id,
+            max_connections,
+        )
+        .map_err(MetalQuicBindError::Udp)
+    }
+
+    /// Binds a dual server + client QUIC v1 peer endpoint verifying peer leaf
+    /// Ed25519 certificates (optionally pinned to `pinned_leaf_der`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_peer_ed25519(
+        sockets: &mut SocketSet<'_>,
+        port: u16,
+        rx_slots: usize,
+        tx_slots: usize,
+        core_id: u8,
+        max_connections: usize,
+        cert_chain_der: Vec<Vec<u8>>,
+        pkcs8_key_der: &[u8],
+        pinned_leaf_der: Option<Vec<u8>>,
+        alpn_protocols: Vec<Vec<u8>>,
+    ) -> Result<Self, MetalQuicBindError> {
+        let verifier: Arc<dyn Tls13CertVerifier> =
+            Arc::new(Ed25519LeafCertVerifier { pinned_leaf_der });
+        Self::bind_peer(
+            sockets,
+            port,
+            rx_slots,
+            tx_slots,
+            core_id,
+            max_connections,
+            cert_chain_der,
+            pkcs8_key_der,
+            verifier,
+            alpn_protocols,
+        )
+    }
+
+    /// Initiates an outbound client QUIC v1 connection to `peer` on this endpoint.
+    pub fn connect(
+        &mut self,
+        peer: PeerAddr,
+        server_name: alloc::string::String,
+        now_us: u64,
+    ) -> Result<ConnId, QuicError> {
+        self.endpoint.connect(peer, server_name, now_us)
+    }
+
     /// Binds a QUIC v1 endpoint (server or client) with a custom [`QuicConfig`].
     pub fn bind_with_config(
         sockets: &mut SocketSet<'_>,
@@ -295,6 +375,18 @@ impl MetalQuicEndpoint {
         &mut self,
         sockets: &mut SocketSet<'_>,
         now_us: u64,
+        on_conn: impl FnMut(ConnId, &mut QuicConnection),
+    ) -> usize {
+        self.poll_ingress_filtered(sockets, now_us, |_| true, on_conn)
+    }
+
+    /// Like [`Self::poll_ingress`], but enforces a pre-handshake peer filter
+    /// `allow_peer(remote_endpoint)` before feeding any datagram into QUIC.
+    pub fn poll_ingress_filtered(
+        &mut self,
+        sockets: &mut SocketSet<'_>,
+        now_us: u64,
+        allow_peer: impl Fn(IpEndpoint) -> bool,
         mut on_conn: impl FnMut(ConnId, &mut QuicConnection),
     ) -> usize {
         let mut count = 0usize;
@@ -303,6 +395,9 @@ impl MetalQuicEndpoint {
             self.rx_buf[..take].copy_from_slice(&data[..take]);
             (take, ep)
         }) {
+            if !allow_peer(remote) {
+                continue;
+            }
             count += 1;
             let IpAddress::Ipv4(v4) = remote.addr;
             let peer = PeerAddr::v4(v4.octets(), remote.port);

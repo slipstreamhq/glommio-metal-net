@@ -47,7 +47,7 @@ use rustls::{
         tls13::HkdfUsingHmac,
     },
     ffdhe_groups::FfdheGroup,
-    server::UnbufferedServerConnection,
+    server::{UnbufferedServerConnection, WebPkiClientVerifier},
     sign::{Signer, SigningKey},
     time_provider::TimeProvider,
     unbuffered::{ConnectionState, EncodeError, EncryptError, InsufficientSizeError},
@@ -56,6 +56,7 @@ use rustls::{
 use rustls_pki_types::{
     AlgorithmIdentifier, CertificateDer, InvalidSignature, PrivateKeyDer, PrivatePkcs8KeyDer,
     ServerName, SignatureVerificationAlgorithm, SubjectPublicKeyInfoDer, UnixTime, alg_id,
+    pem::PemObject,
 };
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zeroize::Zeroize as _;
@@ -981,6 +982,224 @@ pub fn generate_self_signed_ed25519(
     )
 }
 
+fn der_cn_name(common_name: &str) -> Vec<u8> {
+    let cn_oid = der_tlv(0x06, &[0x55, 0x04, 0x03]);
+    let cn_val = der_tlv(0x0C, common_name.as_bytes());
+    let cn_attr = der_seq(&[&cn_oid, &cn_val]);
+    let cn_rdn = der_tlv(0x31, &cn_attr);
+    der_seq(&[&cn_rdn])
+}
+
+/// Generates a fresh, RFC 5280 / RFC 8410 Ed25519 root CA certificate
+/// (`BasicConstraints CA:TRUE`, `KeyUsage keyCertSign | cRLSign`) and matching
+/// PKCS#8 private key DER using the bare-metal CSPRNG.
+pub fn generate_ed25519_ca(
+    common_name: &str,
+) -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
+    let mut seed = [0u8; 32];
+    fill_metal_random(&mut seed);
+    let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
+    let pkcs8_der = encode_ed25519_pkcs8_der(&seed);
+    seed.zeroize();
+
+    let mut serial = [0u8; 8];
+    fill_metal_random(&mut serial);
+    serial[0] = (serial[0] & 0x7F) | 0x01;
+
+    let version_v3 = der_tlv(0xA0, &der_tlv(0x02, &[0x02]));
+    let serial_der = der_tlv(0x02, &serial);
+    let ed_oid = der_tlv(0x06, OID_ED25519);
+    let alg_ed25519 = der_seq(&[&ed_oid]);
+    let name_der = der_cn_name(common_name);
+
+    let not_before = der_tlv(0x17, b"250101000000Z");
+    let not_after = der_tlv(0x17, b"351231235959Z");
+    let validity_der = der_seq(&[&not_before, &not_after]);
+
+    let pub_bits = der_bit_string(signing_key.verifying_key().as_bytes());
+    let spki_der = der_seq(&[&alg_ed25519, &pub_bits]);
+
+    // BasicConstraints (2.5.29.19), critical, CA=TRUE
+    let ca_true = der_tlv(0x01, &[0xFF]);
+    let ext_bc = der_seq(&[
+        &der_tlv(0x06, &[0x55, 0x1D, 0x13]),
+        &der_tlv(0x01, &[0xFF]),
+        &der_tlv(0x04, &der_seq(&[&ca_true])),
+    ]);
+
+    // KeyUsage (2.5.29.15), critical, keyCertSign (bit 5) + cRLSign (bit 6) -> 0x06, 1 unused bit
+    let ext_ku = der_seq(&[
+        &der_tlv(0x06, &[0x55, 0x1D, 0x0F]),
+        &der_tlv(0x01, &[0xFF]),
+        &der_tlv(0x04, &der_tlv(0x03, &[0x01, 0x06])),
+    ]);
+
+    let exts_seq = der_seq(&[&ext_bc, &ext_ku]);
+    let exts_tagged = der_tlv(0xA3, &exts_seq);
+
+    let tbs_der = der_seq(&[
+        &version_v3,
+        &serial_der,
+        &alg_ed25519,
+        &name_der,
+        &validity_der,
+        &name_der,
+        &spki_der,
+        &exts_tagged,
+    ]);
+
+    let sig = signing_key.sign(&tbs_der).to_bytes();
+    let sig_bits = der_bit_string(&sig);
+    let cert_der = der_seq(&[&tbs_der, &alg_ed25519, &sig_bits]);
+
+    (
+        CertificateDer::from(cert_der),
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8_der)),
+    )
+}
+
+/// Issues a CA-signed X.509 v3 Ed25519 leaf certificate suitable for mutual TLS
+/// (`serverAuth` + `clientAuth`, DNS + IPv4 + IPv6 `SubjectAltName`s) and a
+/// freshly generated PKCS#8 private key DER.
+pub fn issue_ed25519_leaf_cert(
+    ca_common_name: &str,
+    ca_key: &PrivateKeyDer<'_>,
+    leaf_common_name: &str,
+    san_ipv4s: &[[u8; 4]],
+    san_ipv6s: &[[u8; 16]],
+) -> Result<(CertificateDer<'static>, PrivateKeyDer<'static>), Error> {
+    let PrivateKeyDer::Pkcs8(ca_pkcs8) = ca_key else {
+        return Err(Error::General(
+            "CA private key must be PKCS#8 Ed25519 DER".into(),
+        ));
+    };
+    let mut ca_seed = parse_ed25519_pkcs8_seed(ca_pkcs8.secret_pkcs8_der())
+        .ok_or_else(|| Error::General("invalid CA PKCS#8 Ed25519 private key DER".into()))?;
+    let issuer_key = ed25519_dalek::SigningKey::from_bytes(&ca_seed);
+    ca_seed.zeroize();
+
+    let mut leaf_seed = [0u8; 32];
+    fill_metal_random(&mut leaf_seed);
+    let leaf_key = ed25519_dalek::SigningKey::from_bytes(&leaf_seed);
+    let leaf_pkcs8_der = encode_ed25519_pkcs8_der(&leaf_seed);
+    leaf_seed.zeroize();
+
+    let mut serial = [0u8; 8];
+    fill_metal_random(&mut serial);
+    serial[0] = (serial[0] & 0x7F) | 0x01;
+
+    let version_v3 = der_tlv(0xA0, &der_tlv(0x02, &[0x02]));
+    let serial_der = der_tlv(0x02, &serial);
+    let ed_oid = der_tlv(0x06, OID_ED25519);
+    let alg_ed25519 = der_seq(&[&ed_oid]);
+    let issuer_name_der = der_cn_name(ca_common_name);
+    let subject_name_der = der_cn_name(leaf_common_name);
+
+    let not_before = der_tlv(0x17, b"250101000000Z");
+    let not_after = der_tlv(0x17, b"351231235959Z");
+    let validity_der = der_seq(&[&not_before, &not_after]);
+
+    let pub_bits = der_bit_string(leaf_key.verifying_key().as_bytes());
+    let spki_der = der_seq(&[&alg_ed25519, &pub_bits]);
+
+    // BasicConstraints (CA=FALSE)
+    let ext_bc = der_seq(&[
+        &der_tlv(0x06, &[0x55, 0x1D, 0x13]),
+        &der_tlv(0x01, &[0xFF]),
+        &der_tlv(0x04, &der_seq(&[])),
+    ]);
+
+    // KeyUsage: digitalSignature (bit 0)
+    let ext_ku = der_seq(&[
+        &der_tlv(0x06, &[0x55, 0x1D, 0x0F]),
+        &der_tlv(0x01, &[0xFF]),
+        &der_tlv(0x04, &der_tlv(0x03, &[0x07, 0x80])),
+    ]);
+
+    // ExtendedKeyUsage: serverAuth (1.3.6.1.5.5.7.3.1) + clientAuth (1.3.6.1.5.5.7.3.2)
+    let eku_server_auth = der_tlv(0x06, &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]);
+    let eku_client_auth = der_tlv(0x06, &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02]);
+    let ext_eku = der_seq(&[
+        &der_tlv(0x06, &[0x55, 0x1D, 0x25]),
+        &der_tlv(0x04, &der_seq(&[&eku_server_auth, &eku_client_auth])),
+    ]);
+
+    // SubjectAltName: DNS common_name + optional localhost + IPv4 + IPv6 literals
+    let mut san_entries = Vec::new();
+    san_entries.extend_from_slice(&der_tlv(0x82, leaf_common_name.as_bytes()));
+    if leaf_common_name != "localhost" {
+        san_entries.extend_from_slice(&der_tlv(0x82, b"localhost"));
+    }
+    for ip in san_ipv4s {
+        san_entries.extend_from_slice(&der_tlv(0x87, ip));
+    }
+    for ip6 in san_ipv6s {
+        san_entries.extend_from_slice(&der_tlv(0x87, ip6));
+    }
+    let ext_san = der_seq(&[
+        &der_tlv(0x06, &[0x55, 0x1D, 0x11]),
+        &der_tlv(0x04, &der_tlv(0x30, &san_entries)),
+    ]);
+
+    let exts_seq = der_seq(&[&ext_bc, &ext_ku, &ext_eku, &ext_san]);
+    let exts_tagged = der_tlv(0xA3, &exts_seq);
+
+    let tbs_der = der_seq(&[
+        &version_v3,
+        &serial_der,
+        &alg_ed25519,
+        &issuer_name_der,
+        &validity_der,
+        &subject_name_der,
+        &spki_der,
+        &exts_tagged,
+    ]);
+
+    let sig = issuer_key.sign(&tbs_der).to_bytes();
+    let sig_bits = der_bit_string(&sig);
+    let cert_der = der_seq(&[&tbs_der, &alg_ed25519, &sig_bits]);
+
+    Ok((
+        CertificateDer::from(cert_der),
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_pkcs8_der)),
+    ))
+}
+
+/// Parses one or more X.509 certificates from either PEM (`-----BEGIN ...`) or
+/// raw DER bytes in `#![no_std]` + `alloc`.
+pub fn parse_pem_or_der_certs(raw: &[u8]) -> Result<Vec<CertificateDer<'static>>, Error> {
+    if raw.is_empty() {
+        return Err(Error::General("empty certificate input".into()));
+    }
+    if raw.windows(11).any(|w| w == b"-----BEGIN ") {
+        let mut out = Vec::new();
+        for item in CertificateDer::pem_slice_iter(raw) {
+            let cert = item.map_err(|_| Error::General("invalid certificate PEM".into()))?;
+            out.push(cert);
+        }
+        if out.is_empty() {
+            return Err(Error::General("PEM contained zero certificates".into()));
+        }
+        Ok(out)
+    } else {
+        Ok(vec![CertificateDer::from(raw.to_vec())])
+    }
+}
+
+/// Parses a private key from either PEM (`-----BEGIN ...`) or raw PKCS#8 DER
+/// bytes in `#![no_std]` + `alloc`.
+pub fn parse_pem_or_der_private_key(raw: &[u8]) -> Result<PrivateKeyDer<'static>, Error> {
+    if raw.is_empty() {
+        return Err(Error::General("empty private key input".into()));
+    }
+    if raw.windows(11).any(|w| w == b"-----BEGIN ") {
+        PrivateKeyDer::from_pem_slice(raw)
+            .map_err(|_| Error::General("invalid private key PEM".into()))
+    } else {
+        Ok(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(raw.to_vec())))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // CryptoProvider, TimeProvider, ServerConfig builder, and MetalTlsSession
 // ---------------------------------------------------------------------------
@@ -1068,6 +1287,126 @@ pub fn build_tls13_client_config_with_roots(
         .with_root_certificates(roots)
         .with_no_client_auth();
     Ok(Arc::new(cfg))
+}
+
+/// Builds a `#![no_std]` TLS 1.3 **mutual-TLS (mTLS)** [`ServerConfig`]
+/// enforcing client certificate chain verification against `roots` via
+/// [`WebPkiClientVerifier`], using [`metal_crypto_provider`] and `time_provider`.
+pub fn build_tls13_mtls_server_config(
+    roots: RootCertStore,
+    cert_chain: Vec<CertificateDer<'static>>,
+    private_key: PrivateKeyDer<'static>,
+    alpn_protocols: Vec<Vec<u8>>,
+    time_provider: Arc<dyn TimeProvider>,
+) -> Result<Arc<ServerConfig>, Error> {
+    let provider = Arc::new(metal_crypto_provider());
+    let client_verifier =
+        WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
+            .build()
+            .map_err(|_| Error::General("failed to build WebPkiClientVerifier".into()))?;
+    let mut cfg = ServerConfig::builder_with_details(provider, time_provider)
+        .with_protocol_versions(&[&TLS13])?
+        .with_client_cert_verifier(client_verifier)
+        .with_single_cert(cert_chain, private_key)?;
+    cfg.send_tls13_tickets = 0;
+    cfg.max_early_data_size = 0;
+    cfg.ignore_client_order = true;
+    cfg.alpn_protocols = alpn_protocols;
+    Ok(Arc::new(cfg))
+}
+
+/// Builds a `#![no_std]` TLS 1.3 **mutual-TLS (mTLS)** [`ClientConfig`]
+/// verifying server certificates against `roots` and presenting `(cert_chain,
+/// private_key)` as this node's client identity.
+pub fn build_tls13_mtls_client_config(
+    roots: RootCertStore,
+    cert_chain: Vec<CertificateDer<'static>>,
+    private_key: PrivateKeyDer<'static>,
+    alpn_protocols: Vec<Vec<u8>>,
+    time_provider: Arc<dyn TimeProvider>,
+) -> Result<Arc<ClientConfig>, Error> {
+    let mut cfg =
+        ClientConfig::builder_with_details(Arc::new(metal_crypto_provider()), time_provider)
+            .with_protocol_versions(&[&TLS13])?
+            .with_root_certificates(roots)
+            .with_client_auth_cert(cert_chain, private_key)?;
+    cfg.alpn_protocols = alpn_protocols;
+    Ok(Arc::new(cfg))
+}
+
+/// Reusable bare-metal TLS 1.3 mutual-TLS (`mTLS`) configuration bundle pairing
+/// a client-cert-enforcing [`ServerConfig`], a client-auth [`ClientConfig`],
+/// and the verified outbound [`ServerName`].
+#[derive(Clone)]
+pub struct MetalTlsConfig {
+    /// Server-side [`ServerConfig`] authenticating inbound peers.
+    pub server_config: Arc<ServerConfig>,
+    /// Client-side [`ClientConfig`] authenticating outbound peers and presenting client auth.
+    pub client_config: Arc<ClientConfig>,
+    /// Verified server DNS or IP [`ServerName`] for outbound TLS handshakes.
+    pub server_name: ServerName<'static>,
+    /// `true` when mutual TLS client certificate verification is enforced.
+    pub mutual_tls: bool,
+}
+
+impl fmt::Debug for MetalTlsConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MetalTlsConfig")
+            .field("server_name", &self.server_name)
+            .field("mutual_tls", &self.mutual_tls)
+            .finish()
+    }
+}
+
+impl MetalTlsConfig {
+    /// Builds a strict TLS 1.3 mutual-TLS [`MetalTlsConfig`] from PEM or DER CA,
+    /// node certificate chain, and PKCS#8 private key bytes.
+    pub fn from_pem_or_der_mtls(
+        ca_bytes: &[u8],
+        cert_bytes: &[u8],
+        key_bytes: &[u8],
+        server_name: &str,
+        alpn_protocols: Vec<Vec<u8>>,
+        time_provider: Arc<dyn TimeProvider>,
+    ) -> Result<Self, Error> {
+        let ca_certs = parse_pem_or_der_certs(ca_bytes)?;
+        let cert_chain = parse_pem_or_der_certs(cert_bytes)?;
+        let private_key = parse_pem_or_der_private_key(key_bytes)?;
+        let sni = ServerName::try_from(alloc::string::String::from(server_name))
+            .map_err(|_| Error::General("invalid TLS server_name".into()))?;
+
+        let mut server_roots = RootCertStore::empty();
+        let mut client_roots = RootCertStore::empty();
+        for cert in ca_certs {
+            server_roots
+                .add(cert.clone())
+                .map_err(|_| Error::General("failed to add CA cert to server root store".into()))?;
+            client_roots
+                .add(cert)
+                .map_err(|_| Error::General("failed to add CA cert to client root store".into()))?;
+        }
+
+        let server_config = build_tls13_mtls_server_config(
+            server_roots,
+            cert_chain.clone(),
+            private_key.clone_key(),
+            alpn_protocols.clone(),
+            Arc::clone(&time_provider),
+        )?;
+        let client_config = build_tls13_mtls_client_config(
+            client_roots,
+            cert_chain,
+            private_key,
+            alpn_protocols,
+            time_provider,
+        )?;
+        Ok(Self {
+            server_config,
+            client_config,
+            server_name: sni,
+            mutual_tls: true,
+        })
+    }
 }
 
 /// Builds a `#![no_std]` TLS 1.3 [`ClientConfig`] verifying public HTTPS server

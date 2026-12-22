@@ -454,9 +454,13 @@ pub struct MetalHttpClientConfig {
     /// Optional TLS 1.3 [`ClientConfig`] required for `https://` endpoints.
     ///
     /// Build via [`crate::build_tls13_client_config_webpki`] (for AWS S3 /
-    /// public HTTPS) or [`crate::build_tls13_client_config_with_roots`] (for
-    /// private / self-signed Ed25519 cluster CAs).
+    /// public HTTPS), [`crate::build_tls13_client_config_with_roots`], or
+    /// [`crate::build_tls13_mtls_client_config`] (for private Ed25519 mTLS CAs).
     pub tls_config: Option<Arc<ClientConfig>>,
+    /// Optional explicit TLS SNI [`ServerName`] overriding the URL host during
+    /// certificate verification (enables encrypted mTLS VPC forwarding to
+    /// dynamic IP literals using a shared cluster DNS SAN).
+    pub tls_server_name_override: Option<ServerName<'static>>,
     /// Optional explicit IPv4 DNS server overriding DHCPv4 and AWS link-local DNS.
     pub dns_server: Option<Ipv4Address>,
     /// Per-request TCP receive buffer size (default `64 KiB`).
@@ -469,6 +473,7 @@ impl Default for MetalHttpClientConfig {
     fn default() -> Self {
         Self {
             tls_config: None,
+            tls_server_name_override: None,
             dns_server: None,
             tcp_rx_buf_bytes: DEFAULT_HTTP_CLIENT_TCP_RX_BYTES,
             tcp_tx_buf_bytes: DEFAULT_HTTP_CLIENT_TCP_TX_BYTES,
@@ -480,6 +485,7 @@ impl fmt::Debug for MetalHttpClientConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MetalHttpClientConfig")
             .field("has_tls_config", &self.tls_config.is_some())
+            .field("tls_server_name_override", &self.tls_server_name_override)
             .field("dns_server", &self.dns_server)
             .field("tcp_rx_buf_bytes", &self.tcp_rx_buf_bytes)
             .field("tcp_tx_buf_bytes", &self.tcp_tx_buf_bytes)
@@ -499,6 +505,13 @@ impl MetalHttpClientConfig {
     #[must_use]
     pub fn with_tls_config(mut self, tls_config: Arc<ClientConfig>) -> Self {
         self.tls_config = Some(tls_config);
+        self
+    }
+
+    /// Overrides the TLS SNI [`ServerName`] verified on outbound `https://` requests.
+    #[must_use]
+    pub fn with_tls_server_name(mut self, server_name: ServerName<'static>) -> Self {
+        self.tls_server_name_override = Some(server_name);
         self
     }
 
@@ -602,9 +615,12 @@ impl MetalHttpClient {
                     "https:// request attempted without a configured TLS ClientConfig",
                 ))
             })?;
-            let server_name = ServerName::try_from(parsed.host.clone()).map_err(|_| {
-                HttpClientError::InvalidUrl(format!("invalid TLS SNI host `{}`", parsed.host))
-            })?;
+            let server_name = match &self.config.tls_server_name_override {
+                Some(sni) => sni.clone(),
+                None => ServerName::try_from(parsed.host.clone()).map_err(|_| {
+                    HttpClientError::InvalidUrl(format!("invalid TLS SNI host `{}`", parsed.host))
+                })?,
+            };
             Some((Arc::clone(tls_cfg), server_name))
         } else {
             None
