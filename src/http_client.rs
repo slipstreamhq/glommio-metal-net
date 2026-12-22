@@ -17,7 +17,6 @@
 #![forbid(unsafe_code)]
 
 use alloc::{
-    borrow::ToOwned,
     collections::BTreeMap,
     format,
     rc::Rc,
@@ -33,6 +32,8 @@ use core::{
 };
 
 use glommio_metal_runtime::{current_executor_id, now};
+use http1_core::Http1Error;
+pub use http1_core::parse_http_date_unix_secs;
 use rustls::{ClientConfig, time_provider::TimeProvider};
 use rustls_pki_types::{ServerName, UnixTime};
 use smoltcp::wire::Ipv4Address;
@@ -41,12 +42,12 @@ use crate::{
     net_stack::MetalNetStack,
     tcp_client::{
         AWS_VPC_DNS_SERVER, MetalClientStream, MetalDnsResolver, MetalNetError, MetalTcpStream,
-        decode_dns_a_answer, encode_dns_query_bytes, parse_ipv4_address,
+        decode_dns_a_answer, encode_dns_query_bytes,
     },
 };
 
 /// Maximum HTTP response header section size permitted (`64 KiB`).
-pub const MAX_HTTP_RESPONSE_HEADER_BYTES: usize = 64 * 1024;
+pub const MAX_HTTP_RESPONSE_HEADER_BYTES: usize = http1_core::DEFAULT_MAX_HEADER_BYTES;
 
 /// Default per-connection TCP receive buffer size (`64 KiB`).
 pub const DEFAULT_HTTP_CLIENT_TCP_RX_BYTES: usize = 64 * 1024;
@@ -56,8 +57,6 @@ pub const DEFAULT_HTTP_CLIENT_TCP_TX_BYTES: usize = 64 * 1024;
 
 /// Link-local AWS AmazonProvidedDNS IPv4 address reachable from EC2 VPC instances.
 pub const AWS_VPC_LINK_LOCAL_DNS: Ipv4Address = AWS_VPC_DNS_SERVER;
-
-const MAX_INTERIM_RESPONSES: usize = 4;
 
 /// Errors returned by [`MetalHttpClient`], [`ParsedUrl`], HTTP/1.1 decoding, or DNS resolution.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -213,90 +212,25 @@ impl TimeProvider for MetalWallClock {
     }
 }
 
-/// Parses an RFC 9110 IMF-fixdate HTTP `Date` header (`"Sun, 06 Nov 1994 08:49:37 GMT"`)
-/// into Unix epoch seconds using Howard Hinnant's exact civil-to-days formula.
-#[must_use]
-pub fn parse_http_date_unix_secs(raw: &str) -> Option<u64> {
-    let trimmed = raw.trim();
-    // Format: "Day, DD Mon YYYY HH:MM:SS GMT"
-    let (_, rest) = trimmed.split_once(',')?;
-    let mut parts = rest.split_ascii_whitespace();
-    let day_str = parts.next()?;
-    let mon_str = parts.next()?;
-    let year_str = parts.next()?;
-    let time_str = parts.next()?;
-    let tz_str = parts.next()?;
-    if parts.next().is_some() || !tz_str.eq_ignore_ascii_case("GMT") {
-        return None;
-    }
-
-    let day: u32 = day_str.parse().ok()?;
-    let month: u32 = match mon_str {
-        "Jan" => 1,
-        "Feb" => 2,
-        "Mar" => 3,
-        "Apr" => 4,
-        "May" => 5,
-        "Jun" => 6,
-        "Jul" => 7,
-        "Aug" => 8,
-        "Sep" => 9,
-        "Oct" => 10,
-        "Nov" => 11,
-        "Dec" => 12,
-        _ => return None,
-    };
-    let year: i64 = year_str.parse().ok()?;
-    if year < 1970 || !(1..=31).contains(&day) {
-        return None;
-    }
-    let max_day = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
-                29
-            } else {
-                28
-            }
+fn map_http1_error(err: Http1Error) -> HttpClientError {
+    match err {
+        Http1Error::InvalidUrl(msg) => HttpClientError::InvalidUrl(msg),
+        Http1Error::InvalidRequest(msg) => HttpClientError::InvalidRequest(msg),
+        Http1Error::HeaderTooLarge { .. } | Http1Error::BodyTooLarge { .. } => {
+            HttpClientError::ResponseTooLarge(err.to_string())
         }
-        _ => return None,
-    };
-    if day > max_day {
-        return None;
+        Http1Error::Malformed(msg) => HttpClientError::MalformedResponse(msg),
+        Http1Error::Incomplete => HttpClientError::MalformedResponse(String::from(
+            "peer closed connection before HTTP response completed",
+        )),
     }
-
-    let mut tparts = time_str.split(':');
-    let hour: u64 = tparts.next()?.parse().ok()?;
-    let min: u64 = tparts.next()?.parse().ok()?;
-    let sec: u64 = tparts.next()?.parse().ok()?;
-    if tparts.next().is_some() || hour > 23 || min > 59 || sec > 60 {
-        return None;
-    }
-    let sec = sec.min(59);
-
-    let y = year - i64::from(month <= 2);
-    let era = y.div_euclid(400);
-    let yoe = (y - era * 400) as u64;
-    let mp = if month > 2 {
-        u64::from(month - 3)
-    } else {
-        u64::from(month + 9)
-    };
-    let doy = (153 * mp + 2) / 5 + u64::from(day) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + (doe as i64) - 719_468;
-    if days < 0 {
-        return None;
-    }
-    Some((days as u64) * 86_400 + hour * 3_600 + min * 60 + sec)
 }
 
 // ---------------------------------------------------------------------------
-// URL Parser (Preserving S3 Dot Segments Verbatim)
+// URL Parser (Delegated to `http1-core`, Preserving S3 Dot Segments Verbatim)
 // ---------------------------------------------------------------------------
 
-/// Parsed `http://` or `https://` target URL.
+/// Parsed `http://` or `https://` target URL for the IPv4 metal stack.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedUrl {
     /// `true` for `https://`, `false` for `http://`.
@@ -315,97 +249,35 @@ pub struct ParsedUrl {
 }
 
 impl ParsedUrl {
-    /// Parses and validates an `http://` or `https://` URL.
+    /// Parses and validates an IPv4/DNS `http://` or `https://` URL via [`http1_core::ParsedUrl`].
     pub fn parse(raw: &str) -> Result<Self, HttpClientError> {
-        if raw.is_empty() || raw.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b'#') {
+        let core = http1_core::ParsedUrl::parse(raw).map_err(map_http1_error)?;
+        if core.is_ipv6 {
             return Err(HttpClientError::InvalidUrl(String::from(
-                "URL is empty or contains whitespace, control bytes, or fragment",
+                "IPv6 literals are not supported by the IPv4 metal stack",
             )));
         }
-        let (is_https, default_port, rest) = if let Some(r) = raw.strip_prefix("https://") {
-            (true, 443u16, r)
-        } else if let Some(r) = raw.strip_prefix("http://") {
-            (false, 80u16, r)
-        } else {
-            return Err(HttpClientError::InvalidUrl(String::from(
-                "URL scheme must be http:// or https://",
-            )));
-        };
-
-        let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
-        let authority = &rest[..authority_end];
-        let tail = &rest[authority_end..];
-        if authority.is_empty() || authority.contains('@') {
-            return Err(HttpClientError::InvalidUrl(String::from(
-                "URL authority is empty or contains userinfo",
-            )));
-        }
-
-        let (host_raw, port_opt) = if let Some(colon) = authority.rfind(':') {
-            if authority[..colon].contains(':') || authority.starts_with('[') {
-                return Err(HttpClientError::InvalidUrl(String::from(
-                    "IPv6 literals are not supported by the IPv4 metal stack",
-                )));
-            }
-            let h = &authority[..colon];
-            let p_str = &authority[colon + 1..];
-            if h.is_empty() || p_str.is_empty() || !p_str.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(HttpClientError::InvalidUrl(String::from(
-                    "malformed host:port authority",
-                )));
-            }
-            let p = p_str
-                .parse::<u16>()
-                .map_err(|_| HttpClientError::InvalidUrl(String::from("port out of range")))?;
-            if p == 0 {
-                return Err(HttpClientError::InvalidUrl(String::from(
-                    "port must be non-zero",
-                )));
-            }
-            (h, Some(p))
-        } else {
-            if authority.starts_with('[') {
-                return Err(HttpClientError::InvalidUrl(String::from(
-                    "IPv6 literals are not supported by the IPv4 metal stack",
-                )));
-            }
-            (authority, None)
-        };
-
-        if host_raw.is_empty()
-            || !host_raw
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
-        {
-            return Err(HttpClientError::InvalidUrl(String::from(
-                "invalid host characters",
-            )));
-        }
-
-        let host = host_raw.to_ascii_lowercase();
-        let ipv4 = parse_ipv4_address(&host);
-        let port = port_opt.unwrap_or(default_port);
-        let host_header = if port == default_port {
-            host.clone()
-        } else {
-            format!("{host}:{port}")
-        };
-        let target = if tail.is_empty() {
-            String::from("/")
-        } else if tail.starts_with('?') {
-            format!("/{tail}")
-        } else {
-            tail.to_owned()
-        };
-
         Ok(Self {
-            is_https,
-            host,
-            ipv4,
-            port,
-            host_header,
-            target,
+            is_https: core.is_https,
+            host: core.host,
+            ipv4: core.ipv4.map(Ipv4Address::from_octets),
+            port: core.port,
+            host_header: core.host_header,
+            target: core.target,
         })
+    }
+
+    fn to_core(&self) -> http1_core::ParsedUrl {
+        http1_core::ParsedUrl {
+            is_https: self.is_https,
+            host: self.host.clone(),
+            ipv4: self.ipv4.map(|ip| ip.octets()),
+            is_ipv6: false,
+            port: self.port,
+            host_header: self.host_header.clone(),
+            authority: self.host_header.clone(),
+            target: self.target.clone(),
+        }
     }
 }
 
@@ -461,114 +333,21 @@ pub struct MetalHttpResponse {
     pub body: Vec<u8>,
 }
 
-/// Serializes an outbound HTTP/1.1 request to wire bytes with strict
-/// header-injection validation, explicit `Host`, `Connection: close`, and
-/// `Content-Length` framing.
+/// Serializes an outbound HTTP/1.1 request to wire bytes via [`http1_core::encode_request`].
 pub fn encode_http1_request(
     method: &str,
     parsed: &ParsedUrl,
     headers: &[(String, String)],
     body: &[u8],
 ) -> Result<Vec<u8>, HttpClientError> {
-    if method.is_empty()
-        || !method
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || b == b'-' || b == b'_')
-    {
-        return Err(HttpClientError::InvalidRequest(format!(
-            "invalid HTTP method `{method}`"
-        )));
-    }
-
-    let mut has_host = false;
-    let mut has_connection = false;
-    let mut has_content_length = false;
-
-    for (name, val) in headers {
-        if name.is_empty()
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        {
-            return Err(HttpClientError::InvalidRequest(format!(
-                "invalid HTTP header name `{name}`"
-            )));
-        }
-        if val.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
-            return Err(HttpClientError::InvalidRequest(format!(
-                "HTTP header `{name}` value contains forbidden CR/LF/NUL bytes"
-            )));
-        }
-        if name.eq_ignore_ascii_case("host") {
-            has_host = true;
-        } else if name.eq_ignore_ascii_case("connection") {
-            has_connection = true;
-        } else if name.eq_ignore_ascii_case("content-length") {
-            has_content_length = true;
-        }
-    }
-
-    let mut out = Vec::with_capacity(256 + body.len());
-    out.extend_from_slice(method.as_bytes());
-    out.push(b' ');
-    out.extend_from_slice(parsed.target.as_bytes());
-    out.extend_from_slice(b" HTTP/1.1\r\n");
-
-    if !has_host {
-        out.extend_from_slice(b"host: ");
-        out.extend_from_slice(parsed.host_header.as_bytes());
-        out.extend_from_slice(b"\r\n");
-    }
-    for (name, val) in headers {
-        out.extend_from_slice(name.as_bytes());
-        out.extend_from_slice(b": ");
-        out.extend_from_slice(val.as_bytes());
-        out.extend_from_slice(b"\r\n");
-    }
-    if !has_connection {
-        out.extend_from_slice(b"connection: close\r\n");
-    }
-    let needs_content_length = !body.is_empty() || matches!(method, "PUT" | "POST");
-    if !has_content_length && needs_content_length {
-        out.extend_from_slice(b"content-length: ");
-        out.extend_from_slice(body.len().to_string().as_bytes());
-        out.extend_from_slice(b"\r\n");
-    }
-    out.extend_from_slice(b"\r\n");
-    out.extend_from_slice(body);
-    Ok(out)
+    http1_core::encode_request(method, &parsed.to_core(), headers, body).map_err(map_http1_error)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BodyMode {
-    Empty,
-    ContentLength(usize),
-    Chunked(ChunkState),
-    CloseDelimited,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ChunkState {
-    SizeLine,
-    Data(usize),
-    DataCrLf,
-    Trailers,
-}
-
-/// Incremental, bounded HTTP/1.1 wire response parser supporting `1xx` interim
-/// skipping, `HEAD`/`204`/`304` empty bodies, `Content-Length`, RFC 9112
-/// `Transfer-Encoding: chunked`, and close-delimited responses.
+/// Incremental, bounded HTTP/1.1 wire response parser delegating to
+/// [`http1_core::Http1ResponseDecoder`].
 #[derive(Debug)]
 pub struct Http1ResponseDecoder {
-    is_head: bool,
-    max_body_bytes: usize,
-    interim_seen: usize,
-    buf: Vec<u8>,
-    status: Option<u16>,
-    headers: BTreeMap<String, String>,
-    body_mode: Option<BodyMode>,
-    body: Vec<u8>,
-    complete: bool,
+    inner: http1_core::Http1ResponseDecoder,
 }
 
 impl Http1ResponseDecoder {
@@ -577,15 +356,8 @@ impl Http1ResponseDecoder {
     #[must_use]
     pub fn new(method: &str, max_body_bytes: usize) -> Self {
         Self {
-            is_head: method.eq_ignore_ascii_case("HEAD"),
-            max_body_bytes,
-            interim_seen: 0,
-            buf: Vec::with_capacity(2048),
-            status: None,
-            headers: BTreeMap::new(),
-            body_mode: None,
-            body: Vec::new(),
-            complete: false,
+            inner: http1_core::Http1ResponseDecoder::new(method, max_body_bytes)
+                .with_max_header_bytes(MAX_HTTP_RESPONSE_HEADER_BYTES),
         }
     }
 
@@ -593,241 +365,33 @@ impl Http1ResponseDecoder {
     #[inline]
     #[must_use]
     pub const fn is_complete(&self) -> bool {
-        self.complete
+        self.inner.is_complete()
     }
 
     /// Feeds raw plaintext response bytes into the decoder. Returns `Ok(true)`
     /// once the complete response is ready to extract via [`Self::into_response`].
     pub fn feed(&mut self, bytes: &[u8]) -> Result<bool, HttpClientError> {
-        if self.complete {
-            return Ok(true);
-        }
-        if !bytes.is_empty() {
-            self.buf.extend_from_slice(bytes);
-        }
-
-        loop {
-            if self.body_mode.is_none() {
-                let Some(hdr_end) = find_crlf_crlf(&self.buf) else {
-                    if self.buf.len() > MAX_HTTP_RESPONSE_HEADER_BYTES {
-                        return Err(HttpClientError::ResponseTooLarge(String::from(
-                            "HTTP response headers exceed 64 KiB limit",
-                        )));
-                    }
-                    return Ok(false);
-                };
-                if hdr_end > MAX_HTTP_RESPONSE_HEADER_BYTES {
-                    return Err(HttpClientError::ResponseTooLarge(String::from(
-                        "HTTP response headers exceed 64 KiB limit",
-                    )));
-                }
-
-                let head_str = core::str::from_utf8(&self.buf[..hdr_end]).map_err(|_| {
-                    HttpClientError::MalformedResponse(String::from(
-                        "HTTP response headers are not valid UTF-8",
-                    ))
-                })?;
-                let (status, headers, mode) =
-                    parse_response_head(head_str, self.is_head, self.max_body_bytes)?;
-                self.buf.drain(..hdr_end + 4);
-
-                // RFC 9110 §15.2: skip 1xx interim informational responses (except 101).
-                if (100..200).contains(&status) && status != 101 {
-                    self.interim_seen += 1;
-                    if self.interim_seen > MAX_INTERIM_RESPONSES {
-                        return Err(HttpClientError::MalformedResponse(String::from(
-                            "too many 1xx interim HTTP responses",
-                        )));
-                    }
-                    continue;
-                }
-
-                self.status = Some(status);
-                self.headers = headers;
-                if let BodyMode::ContentLength(n) = mode {
-                    self.body.reserve(n.min(64 * 1024));
-                }
-                self.body_mode = Some(mode);
-            }
-
-            match self.body_mode.expect("body_mode initialized") {
-                BodyMode::Empty => {
-                    self.complete = true;
-                    return Ok(true);
-                }
-                BodyMode::ContentLength(expected) => {
-                    let remaining = expected.saturating_sub(self.body.len());
-                    let take = remaining.min(self.buf.len());
-                    if take > 0 {
-                        self.body.extend_from_slice(&self.buf[..take]);
-                        self.buf.drain(..take);
-                    }
-                    if self.body.len() >= expected {
-                        self.complete = true;
-                        return Ok(true);
-                    }
-                    return Ok(false);
-                }
-                BodyMode::CloseDelimited => {
-                    if !self.buf.is_empty() {
-                        let new_len = self.body.len().saturating_add(self.buf.len());
-                        if new_len > self.max_body_bytes {
-                            return Err(HttpClientError::ResponseTooLarge(format!(
-                                "HTTP response body exceeds {} byte limit",
-                                self.max_body_bytes
-                            )));
-                        }
-                        self.body.extend_from_slice(&self.buf);
-                        self.buf.clear();
-                    }
-                    return Ok(false);
-                }
-                BodyMode::Chunked(mut state) => {
-                    let done = self.advance_chunked(&mut state)?;
-                    self.body_mode = Some(BodyMode::Chunked(state));
-                    if done {
-                        self.complete = true;
-                        return Ok(true);
-                    }
-                    return Ok(false);
-                }
-            }
-        }
-    }
-
-    fn advance_chunked(&mut self, state: &mut ChunkState) -> Result<bool, HttpClientError> {
-        let mut pos = 0usize;
-        let result = loop {
-            match *state {
-                ChunkState::SizeLine => {
-                    let Some(line_end) = find_crlf(&self.buf[pos..]) else {
-                        if self.buf.len().saturating_sub(pos) > 4096 {
-                            break Err(HttpClientError::MalformedResponse(String::from(
-                                "chunk size line too long",
-                            )));
-                        }
-                        break Ok(false);
-                    };
-                    let line =
-                        core::str::from_utf8(&self.buf[pos..pos + line_end]).map_err(|_| {
-                            HttpClientError::MalformedResponse(String::from(
-                                "chunk size line is not UTF-8",
-                            ))
-                        })?;
-                    let hex_part = line.split(';').next().unwrap_or("").trim();
-                    if hex_part.is_empty() {
-                        break Err(HttpClientError::MalformedResponse(String::from(
-                            "empty chunk size",
-                        )));
-                    }
-                    let chunk_len = usize::from_str_radix(hex_part, 16).map_err(|_| {
-                        HttpClientError::MalformedResponse(format!(
-                            "invalid hex chunk size `{hex_part}`"
-                        ))
-                    })?;
-                    pos += line_end + 2;
-                    if chunk_len == 0 {
-                        *state = ChunkState::Trailers;
-                    } else {
-                        let projected =
-                            self.body.len().checked_add(chunk_len).ok_or_else(|| {
-                                HttpClientError::ResponseTooLarge(String::from(
-                                    "chunk length overflow",
-                                ))
-                            })?;
-                        if projected > self.max_body_bytes {
-                            break Err(HttpClientError::ResponseTooLarge(format!(
-                                "chunked response exceeds {} byte limit",
-                                self.max_body_bytes
-                            )));
-                        }
-                        *state = ChunkState::Data(chunk_len);
-                    }
-                }
-                ChunkState::Data(rem) => {
-                    let avail = self.buf.len().saturating_sub(pos);
-                    if avail == 0 {
-                        break Ok(false);
-                    }
-                    let take = rem.min(avail);
-                    self.body.extend_from_slice(&self.buf[pos..pos + take]);
-                    pos += take;
-                    let left = rem - take;
-                    if left == 0 {
-                        *state = ChunkState::DataCrLf;
-                    } else {
-                        *state = ChunkState::Data(left);
-                        break Ok(false);
-                    }
-                }
-                ChunkState::DataCrLf => {
-                    if self.buf.len().saturating_sub(pos) < 2 {
-                        break Ok(false);
-                    }
-                    if &self.buf[pos..pos + 2] != b"\r\n" {
-                        break Err(HttpClientError::MalformedResponse(String::from(
-                            "missing CRLF after chunk payload",
-                        )));
-                    }
-                    pos += 2;
-                    *state = ChunkState::SizeLine;
-                }
-                ChunkState::Trailers => {
-                    let rem = &self.buf[pos..];
-                    if rem.starts_with(b"\r\n") {
-                        pos += 2;
-                        break Ok(true);
-                    }
-                    if let Some(end) = find_crlf_crlf(rem) {
-                        pos += end + 4;
-                        break Ok(true);
-                    }
-                    if rem.len() > MAX_HTTP_RESPONSE_HEADER_BYTES {
-                        break Err(HttpClientError::ResponseTooLarge(String::from(
-                            "chunked trailers exceed 64 KiB limit",
-                        )));
-                    }
-                    break Ok(false);
-                }
-            }
-        };
-        if pos > 0 {
-            self.buf.drain(..pos);
-        }
-        result
+        self.inner.feed(bytes).map_err(map_http1_error)
     }
 
     /// Signals transport EOF (TCP FIN or TLS `close_notify`) and extracts the
     /// finalized [`MetalHttpResponse`] if framing is complete or close-delimited.
     pub fn finish_eof(&mut self) -> Result<MetalHttpResponse, HttpClientError> {
-        if self.complete {
-            return self.take_response();
-        }
-        match self.body_mode {
-            Some(BodyMode::CloseDelimited | BodyMode::Empty) => {
-                self.complete = true;
-                self.take_response()
-            }
-            _ => Err(HttpClientError::MalformedResponse(String::from(
-                "peer closed connection before HTTP response completed",
-            ))),
-        }
+        let resp = self.inner.finish_eof().map_err(map_http1_error)?;
+        Ok(MetalHttpResponse {
+            status: resp.status,
+            headers: resp.headers,
+            body: resp.body,
+        })
     }
 
     /// Extracts the decoded [`MetalHttpResponse`] from a completed decoder.
     pub fn take_response(&mut self) -> Result<MetalHttpResponse, HttpClientError> {
-        if !self.complete {
-            return Err(HttpClientError::MalformedResponse(String::from(
-                "HTTP response is incomplete",
-            )));
-        }
-        let status = self.status.take().ok_or_else(|| {
-            HttpClientError::MalformedResponse(String::from("missing HTTP status"))
-        })?;
+        let resp = self.inner.take_response().map_err(map_http1_error)?;
         Ok(MetalHttpResponse {
-            status,
-            headers: core::mem::take(&mut self.headers),
-            body: core::mem::take(&mut self.body),
+            status: resp.status,
+            headers: resp.headers,
+            body: resp.body,
         })
     }
 
@@ -835,112 +399,6 @@ impl Http1ResponseDecoder {
     pub fn into_response(mut self) -> Result<MetalHttpResponse, HttpClientError> {
         self.take_response()
     }
-}
-
-fn find_crlf(buf: &[u8]) -> Option<usize> {
-    buf.windows(2).position(|w| w == b"\r\n")
-}
-
-fn find_crlf_crlf(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n")
-}
-
-fn parse_response_head(
-    head: &str,
-    is_head_req: bool,
-    max_body_bytes: usize,
-) -> Result<(u16, BTreeMap<String, String>, BodyMode), HttpClientError> {
-    let mut lines = head.split("\r\n");
-    let status_line = lines.next().ok_or_else(|| {
-        HttpClientError::MalformedResponse(String::from("empty HTTP status line"))
-    })?;
-    let mut status_parts = status_line.split_ascii_whitespace();
-    let version = status_parts.next().unwrap_or("");
-    if !version.starts_with("HTTP/1.") {
-        return Err(HttpClientError::MalformedResponse(format!(
-            "unsupported HTTP response version `{version}`"
-        )));
-    }
-    let code_str = status_parts.next().ok_or_else(|| {
-        HttpClientError::MalformedResponse(String::from("missing HTTP status code"))
-    })?;
-    if code_str.len() != 3 || !code_str.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(HttpClientError::MalformedResponse(format!(
-            "invalid HTTP status code `{code_str}`"
-        )));
-    }
-    let status = code_str.parse::<u16>().map_err(|_| {
-        HttpClientError::MalformedResponse(format!("invalid HTTP status code `{code_str}`"))
-    })?;
-
-    let mut headers: BTreeMap<String, String> = BTreeMap::new();
-    let mut content_length: Option<usize> = None;
-    let mut is_chunked = false;
-
-    for line in lines {
-        if line.is_empty() {
-            continue;
-        }
-        let (raw_name, raw_val) = line.split_once(':').ok_or_else(|| {
-            HttpClientError::MalformedResponse(String::from("malformed HTTP response header line"))
-        })?;
-        let name = raw_name.trim().to_ascii_lowercase();
-        let val = raw_val.trim();
-        if name.is_empty() {
-            return Err(HttpClientError::MalformedResponse(String::from(
-                "empty HTTP response header name",
-            )));
-        }
-
-        if name == "content-length" {
-            let parsed = val.parse::<usize>().map_err(|_| {
-                HttpClientError::MalformedResponse(format!("invalid Content-Length `{val}`"))
-            })?;
-            if let Some(prev) = content_length
-                && prev != parsed
-            {
-                return Err(HttpClientError::MalformedResponse(String::from(
-                    "conflicting duplicate Content-Length headers",
-                )));
-            }
-            content_length = Some(parsed);
-        } else if name == "transfer-encoding" {
-            for coding in val.split(',').map(str::trim) {
-                if coding.eq_ignore_ascii_case("chunked") {
-                    is_chunked = true;
-                }
-            }
-        }
-
-        headers
-            .entry(name)
-            .and_modify(|existing| {
-                existing.push_str(", ");
-                existing.push_str(val);
-            })
-            .or_insert_with(|| val.to_owned());
-    }
-
-    let mode = if is_head_req || status == 204 || status == 304 || (100..200).contains(&status) {
-        BodyMode::Empty
-    } else if is_chunked {
-        BodyMode::Chunked(ChunkState::SizeLine)
-    } else if let Some(len) = content_length {
-        if len > max_body_bytes {
-            return Err(HttpClientError::ResponseTooLarge(format!(
-                "Content-Length {len} exceeds {max_body_bytes} byte limit"
-            )));
-        }
-        if len == 0 {
-            BodyMode::Empty
-        } else {
-            BodyMode::ContentLength(len)
-        }
-    } else {
-        BodyMode::CloseDelimited
-    };
-
-    Ok((status, headers, mode))
 }
 
 // ---------------------------------------------------------------------------

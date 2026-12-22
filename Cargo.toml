@@ -28,7 +28,7 @@ tls = [
     "dep:zeroize",
 ]
 quic = ["tls", "metal-net", "dep:quic-core"]
-http = ["metal-net", "tls", "dep:bytes", "dep:ws-core"]
+http = ["metal-net", "tls", "dep:bytes", "dep:http1-core", "dep:ws-core"]
 h3   = ["quic"]
 tls-client = [
     "tls",
@@ -39,7 +39,7 @@ tls-client = [
     "dep:webpki-roots",
 ]
 tcp-client = ["metal-net"]
-http-client = ["tcp-client", "tls-client"]
+http-client = ["tcp-client", "tls-client", "dep:http1-core"]
 aws-s3 = ["http-client", "dep:cloud-auth-core", "dep:s3-core", "s3-core/cloud-auth"]
 
 [dependencies]
@@ -49,13 +49,14 @@ ed25519-dalek = { version = "2", default-features = false, features = ["zeroize"
 glommio-metal-drivers = { git = "https://github.com/slipstreamhq/glommio-metal-drivers.git", rev = "542adae", default-features = false }
 glommio-metal-hal = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "9376a62", default-features = false, features = ["alloc"] }
 glommio-metal-runtime = { git = "https://github.com/slipstreamhq/glommio-metal-runtime.git", rev = "9b22994", default-features = false, optional = true }
+http1-core = { git = "https://github.com/slipstreamhq/http1-core.git", rev = "1a699c6", default-features = false, optional = true }
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "sha256"], optional = true }
 p384 = { version = "0.13", default-features = false, features = ["ecdsa", "sha384"], optional = true }
 quic-core = { git = "https://github.com/slipstreamhq/quic-core.git", rev = "feb76d0", default-features = false, features = ["h3"], optional = true }
 rsa = { version = "0.9", default-features = false, features = ["sha2", "u64_digit"], optional = true }
 rustls = { version = "0.23", default-features = false, optional = true }
 rustls-pki-types = { version = "1.12", default-features = false, features = ["alloc"], optional = true }
-s3-core = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "203abe3", default-features = false, optional = true }
+s3-core = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "15f60e8", default-features = false, optional = true }
 sha2 = { version = "0.10", default-features = false, features = ["oid"], optional = true }
 smoltcp = { version = "0.12", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "socket-tcp", "socket-udp"], optional = true }
 webpki-roots = { version = "1", optional = true }

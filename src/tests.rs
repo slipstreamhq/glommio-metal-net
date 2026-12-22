@@ -359,9 +359,8 @@ fn shared_ip_config_publishes_and_deduplicates_arp_peers_lock_free() {
 #[cfg(feature = "http")]
 #[test]
 fn http_server_helpers_parse_keepalive_content_length_and_queries() {
-    use crate::http_server::{
-        parse_content_length, parse_query_usize, push_u64_ascii_str, should_keep_alive,
-    };
+    use crate::http_server::{parse_query_usize, push_u64_ascii_str};
+    use http1_core::{parse_content_length, should_keep_alive};
 
     assert!(should_keep_alive(
         "GET /health HTTP/1.1\r\nHost: x\r\n",
@@ -381,7 +380,7 @@ fn http_server_helpers_parse_keepalive_content_length_and_queries() {
     ));
     assert_eq!(
         parse_content_length("POST /api HTTP/1.1\r\nContent-Length: 42\r\n"),
-        42
+        Ok(Some(42))
     );
     assert_eq!(
         parse_query_usize("/bench/bulk?bytes=16384", "bytes", 1024),
@@ -1391,4 +1390,70 @@ fn http_server_preserves_non_utf8_binary_request_body_losslessly() {
     assert_eq!(observed_body.as_deref(), Some(binary_payload));
     assert_eq!(observed_utf8, Some(false));
     assert!(cli_resp.ends_with(binary_payload));
+}
+
+#[cfg(feature = "metal-net")]
+#[test]
+fn rss_steer_ephemeral_port_partitioning_is_bijective_across_cores() {
+    use alloc::vec::Vec;
+
+    use crate::{DEFAULT_EPHEMERAL_PORT_RANGE, RssSteerConfig, SharedRssSteer};
+
+    fn make_ipv4_frame(proto: u8, src_port: u16, dst_port: u16) -> Vec<u8> {
+        let mut f = alloc::vec![0u8; 14 + 20 + 8];
+        f[12] = 0x08;
+        f[13] = 0x00;
+        f[14] = (4 << 4) | 5;
+        f[23] = proto;
+        let l4 = 14 + 20;
+        f[l4..l4 + 2].copy_from_slice(&src_port.to_be_bytes());
+        f[l4 + 2..l4 + 4].copy_from_slice(&dst_port.to_be_bytes());
+        f
+    }
+
+    // Verify zero gaps and zero overlaps for 1..=16 RSS cores across the full ephemeral range.
+    let (start, end) = DEFAULT_EPHEMERAL_PORT_RANGE;
+    for num_cores in 1..=16usize {
+        let mut prev_end = start - 1;
+        for core_id in 0..num_cores {
+            let (cs, ce) =
+                RssSteerConfig::ephemeral_range_for_core(DEFAULT_EPHEMERAL_PORT_RANGE, core_id, num_cores);
+            assert_eq!(cs, prev_end + 1, "gap/overlap at core {core_id}/{num_cores}");
+            assert!(cs <= ce, "empty range at core {core_id}/{num_cores}");
+            assert_eq!(
+                RssSteerConfig::owner_core_for_port(DEFAULT_EPHEMERAL_PORT_RANGE, cs, num_cores),
+                Some(core_id)
+            );
+            assert_eq!(
+                RssSteerConfig::owner_core_for_port(DEFAULT_EPHEMERAL_PORT_RANGE, ce, num_cores),
+                Some(core_id)
+            );
+            prev_end = ce;
+        }
+        assert_eq!(prev_end, end, "missing tail ports for num_cores={num_cores}");
+    }
+
+    // Verify 4-core SharedRssSteer routes DHCP/SWIM/Raft to Core 0, per-core ephemeral replies
+    // directly to their owning core, and leaves server ports local (None).
+    let cfg = RssSteerConfig::default_client_steering().with_extra_udp_ports([7946, 7947, 0, 0]);
+    let shared = SharedRssSteer::with_core_count(cfg, 4);
+    assert_eq!(shared.core_count(), 4);
+    assert_eq!(shared.target_core(&make_ipv4_frame(17, 67, 68)), Some(0));
+    assert_eq!(shared.target_core(&make_ipv4_frame(17, 7946, 7946)), Some(0));
+    assert_eq!(shared.target_core(&make_ipv4_frame(17, 7947, 7947)), Some(0));
+    assert_eq!(shared.target_core(&make_ipv4_frame(6, 54_321, 8080)), None);
+    assert_eq!(shared.target_core(&make_ipv4_frame(6, 54_321, 9644)), None);
+
+    for core_id in 0..4usize {
+        let (cs, ce) = shared.ephemeral_range_for_core(core_id);
+        let mid = cs + (ce - cs) / 2;
+        assert_eq!(shared.target_core(&make_ipv4_frame(6, 5432, cs)), Some(core_id));
+        assert_eq!(shared.target_core(&make_ipv4_frame(6, 443, mid)), Some(core_id));
+        assert_eq!(shared.target_core(&make_ipv4_frame(17, 53, ce)), Some(core_id));
+    }
+
+    // Legacy Core-0-only mode routes all ephemeral ports to Core 0.
+    let legacy = SharedRssSteer::with_core_count(cfg.with_partitioned_ephemeral_ports(false), 4);
+    assert_eq!(legacy.ephemeral_range_for_core(0), DEFAULT_EPHEMERAL_PORT_RANGE);
+    assert_eq!(legacy.target_core(&make_ipv4_frame(6, 5432, 65_500)), Some(0));
 }

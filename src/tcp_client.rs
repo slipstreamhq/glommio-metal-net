@@ -268,6 +268,8 @@ struct DnsCacheEntry {
 }
 
 struct ResolverState {
+    port_start: u16,
+    port_end: u16,
     next_ephemeral_port: u16,
     next_tx_id: u16,
     dns_cache: BTreeMap<String, DnsCacheEntry>,
@@ -308,9 +310,23 @@ impl fmt::Debug for MetalDnsResolver {
 
 impl MetalDnsResolver {
     /// Creates a new [`MetalDnsResolver`] over `stack` with an optional
-    /// explicit IPv4 `dns_server` (defaulting to DHCPv4 DNS or `169.254.169.253`).
+    /// explicit IPv4 `dns_server` (defaulting to DHCPv4 DNS or `169.254.169.253`),
+    /// automatically inheriting `stack.ephemeral_port_range()` so per-core RSS
+    /// ephemeral port partitioning works without manual configuration.
     #[must_use]
     pub fn new(stack: Rc<RefCell<MetalNetStack<'static>>>, dns_server: Option<Ipv4Address>) -> Self {
+        let range = stack.borrow().ephemeral_port_range();
+        Self::with_ephemeral_range(stack, dns_server, range)
+    }
+
+    /// Creates a [`MetalDnsResolver`] over `stack` restricted to an explicit
+    /// inclusive outbound ephemeral port `range` (`(start, end)`).
+    #[must_use]
+    pub fn with_ephemeral_range(
+        stack: Rc<RefCell<MetalNetStack<'static>>>,
+        dns_server: Option<Ipv4Address>,
+        range: (u16, u16),
+    ) -> Self {
         #[cfg(feature = "tls-client")]
         let seed_u16 = {
             let mut b = [0u8; 2];
@@ -319,16 +335,32 @@ impl MetalDnsResolver {
         };
         #[cfg(not(feature = "tls-client"))]
         let seed_u16 = (now().as_nanos() & 0xFFFF) as u16;
-        let start_port = 49_152u16 + (seed_u16 % 16_000);
+        let (port_start, port_end) = if range.0 > 0 && range.0 <= range.1 {
+            range
+        } else {
+            (49_152, 65_535)
+        };
+        let span = usize::from(port_end - port_start) + 1;
+        let start_port = port_start + ((usize::from(seed_u16)) % span) as u16;
         Self {
             stack,
             dns_server,
             state: Rc::new(RefCell::new(ResolverState {
+                port_start,
+                port_end,
                 next_ephemeral_port: start_port,
                 next_tx_id: seed_u16 ^ 0x5A3C,
                 dns_cache: BTreeMap::new(),
             })),
         }
+    }
+
+    /// Inclusive outbound ephemeral port range used by [`Self::alloc_ephemeral_port`].
+    #[inline]
+    #[must_use]
+    pub fn ephemeral_port_range(&self) -> (u16, u16) {
+        let st = self.state.borrow();
+        (st.port_start, st.port_end)
     }
 
     /// Borrows the underlying shared [`MetalNetStack`].
@@ -338,11 +370,16 @@ impl MetalDnsResolver {
         &self.stack
     }
 
-    /// Allocates the next outbound ephemeral port in `49_152..=65_535`.
+    /// Allocates the next outbound ephemeral port strictly within this
+    /// resolver's configured range (default `stack.ephemeral_port_range()`).
     pub fn alloc_ephemeral_port(&self) -> u16 {
         let mut st = self.state.borrow_mut();
         let port = st.next_ephemeral_port;
-        st.next_ephemeral_port = if port == 65_535 { 49_152 } else { port + 1 };
+        st.next_ephemeral_port = if port >= st.port_end {
+            st.port_start
+        } else {
+            port + 1
+        };
         port
     }
 

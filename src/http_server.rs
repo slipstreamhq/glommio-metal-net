@@ -10,6 +10,8 @@ use alloc::{string::String, sync::Arc, vec, vec::Vec};
 use core::fmt;
 
 use bytes::BytesMut;
+use http1_core::{encode_response, find_header_end, parse_request_head};
+pub use http1_core::{parse_query_usize, push_u64_ascii as push_u64_ascii_str};
 use rustls::ServerConfig;
 use smoltcp::{
     iface::{SocketHandle, SocketSet},
@@ -17,49 +19,13 @@ use smoltcp::{
 };
 use ws_core::{
     OPCODE_CLOSE, OPCODE_PING, OPCODE_PONG, OPCODE_TEXT, decode_ws_frame, encode_ws_frame,
-    find_http_header_end, validate_client_handshake_headers,
+    validate_client_handshake_headers,
 };
 
 use crate::{
     net_stack::{ConnTimeoutConfig, configure_low_latency_tcp},
     tls::MetalTlsSession,
 };
-
-/// Formats an unsigned 64-bit integer into `out` in decimal ASCII without
-/// invoking `core::fmt` machinery.
-#[inline]
-pub fn push_u64_ascii_str(out: &mut String, mut n: u64) {
-    let mut tmp = [0u8; 20];
-    let mut i = tmp.len();
-    loop {
-        i -= 1;
-        tmp[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    if let Ok(digits) = core::str::from_utf8(&tmp[i..]) {
-        out.push_str(digits);
-    }
-}
-
-/// Parses an integer query parameter `key=N` from `raw_path`, returning
-/// `default` if absent or non-numeric.
-pub fn parse_query_usize(raw_path: &str, key: &str, default: usize) -> usize {
-    let Some((_, qs)) = raw_path.split_once('?') else {
-        return default;
-    };
-    for pair in qs.split('&') {
-        if let Some((k, v)) = pair.split_once('=')
-            && k == key
-            && let Ok(n) = v.parse::<usize>()
-        {
-            return n;
-        }
-    }
-    default
-}
 
 /// Configuration for [`MetalHttpWsServer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -674,80 +640,94 @@ impl MetalHttpWsServer {
 
             match slot.mode {
                 ConnMode::HttpRead => {
-                    if let Some(hdr_end) = find_http_header_end(&slot.rx_buf) {
-                        let content_len = {
-                            let req_head =
-                                core::str::from_utf8(&slot.rx_buf[..hdr_end]).unwrap_or("");
-                            parse_content_length(req_head)
-                        };
-                        if content_len > self.cfg.max_req_bytes {
-                            queue_http_response(
-                                slot,
-                                "413 Payload Too Large",
-                                "text/plain",
-                                b"request body too large\n",
-                                false,
-                            );
-                            slot.rx_buf.clear();
-                        } else {
-                            let body_start = hdr_end + 4;
-                            let total_needed = body_start + content_len;
-                            if slot.rx_buf.len() >= total_needed {
-                                let raw = slot.rx_buf.split_to(total_needed).freeze();
-                                let req_head = core::str::from_utf8(&raw[..hdr_end]).unwrap_or("");
-                                let body: &[u8] = if content_len > 0 {
-                                    &raw[body_start..total_needed]
-                                } else {
-                                    &[]
-                                };
-                                let req_line = req_head.split("\r\n").next().unwrap_or("");
-                                let mut parts = req_line.split_whitespace();
-                                let method = parts.next().unwrap_or("");
-                                let raw_path = parts.next().unwrap_or("/");
-                                let version = parts.next().unwrap_or("HTTP/1.1");
-                                let path = raw_path.split('?').next().unwrap_or(raw_path);
-                                let keep_alive = should_keep_alive(req_head, version);
-
-                                outcome.requests_served = outcome.requests_served.saturating_add(1);
-                                self.total_requests_served =
-                                    self.total_requests_served.saturating_add(1);
-                                if slot.tls_enabled {
-                                    self.tls_requests_served =
-                                        self.tls_requests_served.saturating_add(1);
-                                }
-
-                                let was_ws = slot.mode == ConnMode::WebSocket;
-                                self.body_scratch.clear();
-                                let req = HttpRequest {
-                                    method,
-                                    raw_path,
-                                    path,
-                                    headers_raw: req_head,
-                                    body,
-                                    keep_alive,
-                                    is_tls: slot.tls_enabled,
-                                    total_requests_now: self.total_requests_served,
-                                    tls_requests_now: self.tls_requests_served,
-                                    timed_out_connections: self.timed_out_connections,
-                                    ws_clients: self.ws_clients,
-                                };
-                                let mut responder = HttpResponder {
-                                    slot_index: idx,
+                    if let Some(hdr_end) = find_header_end(&slot.rx_buf) {
+                        match parse_request_head(&slot.rx_buf[..hdr_end]) {
+                            Err(_) => {
+                                queue_http_response(
                                     slot,
-                                    scratch: &mut self.body_scratch,
-                                    responded: false,
-                                };
-                                on_http(req, &mut responder);
-                                if !responder.responded {
-                                    responder.respond(
-                                        "404 Not Found",
-                                        "text/plain",
-                                        b"not found\n",
-                                        keep_alive,
-                                    );
-                                }
-                                if !was_ws && slot.mode == ConnMode::WebSocket {
-                                    self.ws_clients = self.ws_clients.saturating_add(1);
+                                    "400 Bad Request",
+                                    "text/plain",
+                                    b"malformed HTTP request\n",
+                                    false,
+                                );
+                                slot.rx_buf.clear();
+                            }
+                            Ok(head) if head.is_chunked => {
+                                queue_http_response(
+                                    slot,
+                                    "411 Length Required",
+                                    "text/plain",
+                                    b"chunked request bodies are not supported\n",
+                                    false,
+                                );
+                                slot.rx_buf.clear();
+                            }
+                            Ok(head) if head.content_length > self.cfg.max_req_bytes => {
+                                queue_http_response(
+                                    slot,
+                                    "413 Payload Too Large",
+                                    "text/plain",
+                                    b"request body too large\n",
+                                    false,
+                                );
+                                slot.rx_buf.clear();
+                            }
+                            Ok(head) => {
+                                let content_len = head.content_length;
+                                let body_start = hdr_end + 4;
+                                let total_needed = body_start + content_len;
+                                if slot.rx_buf.len() >= total_needed {
+                                    let raw = slot.rx_buf.split_to(total_needed).freeze();
+                                    let parsed = parse_request_head(&raw[..hdr_end])
+                                        .expect("validated request head");
+                                    let body: &[u8] = if content_len > 0 {
+                                        &raw[body_start..total_needed]
+                                    } else {
+                                        &[]
+                                    };
+
+                                    outcome.requests_served =
+                                        outcome.requests_served.saturating_add(1);
+                                    self.total_requests_served =
+                                        self.total_requests_served.saturating_add(1);
+                                    if slot.tls_enabled {
+                                        self.tls_requests_served =
+                                            self.tls_requests_served.saturating_add(1);
+                                    }
+
+                                    let was_ws = slot.mode == ConnMode::WebSocket;
+                                    self.body_scratch.clear();
+                                    let req = HttpRequest {
+                                        method: parsed.method,
+                                        raw_path: parsed.raw_path,
+                                        path: parsed.path,
+                                        headers_raw: parsed.headers_raw,
+                                        body,
+                                        keep_alive: parsed.keep_alive,
+                                        is_tls: slot.tls_enabled,
+                                        total_requests_now: self.total_requests_served,
+                                        tls_requests_now: self.tls_requests_served,
+                                        timed_out_connections: self.timed_out_connections,
+                                        ws_clients: self.ws_clients,
+                                    };
+                                    let mut responder = HttpResponder {
+                                        slot_index: idx,
+                                        slot,
+                                        scratch: &mut self.body_scratch,
+                                        responded: false,
+                                    };
+                                    on_http(req, &mut responder);
+                                    if !responder.responded {
+                                        responder.respond(
+                                            "404 Not Found",
+                                            "text/plain",
+                                            b"not found\n",
+                                            parsed.keep_alive,
+                                        );
+                                    }
+                                    if !was_ws && slot.mode == ConnMode::WebSocket {
+                                        self.ws_clients = self.ws_clients.saturating_add(1);
+                                    }
                                 }
                             }
                         }
@@ -882,20 +862,6 @@ impl MetalHttpWsServer {
     }
 }
 
-fn push_usize_ascii(buf: &mut Vec<u8>, mut n: usize) {
-    let mut tmp = [0u8; 20];
-    let mut i = tmp.len();
-    loop {
-        i -= 1;
-        tmp[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    buf.extend_from_slice(&tmp[i..]);
-}
-
 fn queue_http_response(
     slot: &mut ConnSlot,
     status: &str,
@@ -903,52 +869,17 @@ fn queue_http_response(
     body: &[u8],
     keep_alive: bool,
 ) {
-    slot.tx_buf.reserve(128 + body.len());
-    slot.tx_buf.extend_from_slice(b"HTTP/1.1 ");
-    slot.tx_buf.extend_from_slice(status.as_bytes());
-    slot.tx_buf.extend_from_slice(b"\r\nContent-Type: ");
-    slot.tx_buf.extend_from_slice(content_type.as_bytes());
-    slot.tx_buf.extend_from_slice(b"\r\nContent-Length: ");
-    push_usize_ascii(&mut slot.tx_buf, body.len());
-    if keep_alive {
-        slot.tx_buf
-            .extend_from_slice(b"\r\nCache-Control: no-store\r\nConnection: keep-alive\r\n\r\n");
-        slot.mode = ConnMode::HttpWriteKeepAlive;
+    encode_response(
+        status,
+        content_type,
+        body,
+        keep_alive,
+        Some("no-store"),
+        &mut slot.tx_buf,
+    );
+    slot.mode = if keep_alive {
+        ConnMode::HttpWriteKeepAlive
     } else {
-        slot.tx_buf
-            .extend_from_slice(b"\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n");
-        slot.mode = ConnMode::HttpWriteClose;
-    }
-    slot.tx_buf.extend_from_slice(body);
-}
-
-pub(crate) fn should_keep_alive(req_head: &str, version: &str) -> bool {
-    for line in req_head.split("\r\n").skip(1) {
-        if let Some((k, v)) = line.split_once(':')
-            && k.trim().eq_ignore_ascii_case("connection")
-        {
-            for token in v.split(',') {
-                let tok = token.trim();
-                if tok.eq_ignore_ascii_case("close") {
-                    return false;
-                }
-                if tok.eq_ignore_ascii_case("keep-alive") {
-                    return true;
-                }
-            }
-        }
-    }
-    !version.eq_ignore_ascii_case("HTTP/1.0")
-}
-
-pub(crate) fn parse_content_length(req_head: &str) -> usize {
-    for line in req_head.split("\r\n").skip(1) {
-        if let Some((k, v)) = line.split_once(':')
-            && k.trim().eq_ignore_ascii_case("content-length")
-            && let Ok(n) = v.trim().parse::<usize>()
-        {
-            return n;
-        }
-    }
-    0
+        ConnMode::HttpWriteClose
+    };
 }

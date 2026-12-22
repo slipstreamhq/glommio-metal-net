@@ -68,9 +68,10 @@ pub use crate::net_smoltcp::{
 #[cfg(feature = "metal-net")]
 pub use crate::net_stack::{
     ConnTimeoutConfig, DEFAULT_ARP_HOL_COOLDOWN_MS, DEFAULT_BUSY_POLL_WINDOW,
-    DEFAULT_UDP_DATAGRAM_BYTES, IpChange, MetalNetPool, MetalNetStack, MetalNetWorkerSpec,
-    MetalUdpArpGuard, MetalUdpSocket, NetPollOutcome, NetStackConfig, RSS_STEER_QUEUE_CAP,
-    RssSteerConfig, SharedIpConfig, SharedRssSteer, StaticFallbackIpv4, configure_low_latency_tcp,
+    DEFAULT_EPHEMERAL_PORT_RANGE, DEFAULT_UDP_DATAGRAM_BYTES, IpChange, MetalNetPool,
+    MetalNetStack, MetalNetWorkerSpec, MetalUdpArpGuard, MetalUdpSocket, NetPollOutcome,
+    NetStackConfig, RSS_STEER_QUEUE_CAP, RssSteerConfig, SharedIpConfig, SharedRssSteer,
+    StaticFallbackIpv4, configure_low_latency_tcp,
 };
 #[cfg(feature = "quic")]
 pub use crate::quic_net::{MetalQuicBindError, MetalQuicCryptoProvider, MetalQuicEndpoint};
@@ -99,6 +100,8 @@ pub use glommio_metal_drivers;
 pub use glommio_metal_hal;
 #[cfg(feature = "metal-net")]
 pub use glommio_metal_runtime;
+#[cfg(any(feature = "http", feature = "http-client"))]
+pub use http1_core;
 #[cfg(feature = "quic")]
 pub use quic_core;
 #[cfg(feature = "tls")]

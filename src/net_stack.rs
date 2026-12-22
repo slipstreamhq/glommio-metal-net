@@ -23,7 +23,7 @@ use core::{
     fmt,
     future::Future,
     pin::Pin,
-    sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     task::{Context, Poll},
     time::Duration,
 };
@@ -390,22 +390,34 @@ pub fn configure_low_latency_tcp(sock: &mut smoltcp::socket::tcp::Socket<'_>) {
 }
 
 /// Default bounded cross-core capacity (`256` frames, ~384 KiB worst-case) for
-/// steering Core-0-owned client/control frames from secondary RSS NIC queues.
+/// steering cross-core client/control frames between RSS NIC queues.
 pub const RSS_STEER_QUEUE_CAP: usize = 256;
 
-/// Policy defining which inbound IPv4 frames arriving on secondary RSS NIC
-/// queues (`queue_index >= 1`) must be intercepted *before* the secondary
-/// `smoltcp` stack sees them (preventing spurious TCP RST / ICMP Port
-/// Unreachable) and steered lock-free to Core 0's primary [`MetalNetStack`].
+/// Default inclusive IANA dynamic/ephemeral TCP/UDP client port range (`49_152..=65_535`).
+pub const DEFAULT_EPHEMERAL_PORT_RANGE: (u16, u16) = (49_152, 65_535);
+
+/// Policy defining which inbound IPv4 frames arriving on any RSS NIC queue must
+/// be intercepted *before* the local `smoltcp` stack sees them (preventing
+/// spurious TCP RST / ICMP Port Unreachable) and steered lock-free to the
+/// owning core's [`MetalNetStack`].
+///
+/// When [`Self::partition_ephemeral_ports`] is enabled (the default in
+/// [`Self::default_client_steering`]), [`MetalNetPool::from_devices`] splits
+/// [`Self::client_ephemeral_range`] into `Q` disjoint contiguous port slices so
+/// **every** RSS core (`0..Q`) can open outbound PostgreSQL, S3, DNS, and HTTP
+/// client connections directly without routing outbound I/O through Core 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RssSteerConfig {
     /// Steer inbound IPv4 UDP packets addressed to port `68` (DHCPv4 replies)
     /// to Core 0. Defaults to `true`.
     pub steer_dhcp_client: bool,
-    /// Optional inclusive `(start, end)` destination port range for Core 0's
-    /// outbound TCP/UDP client sockets (for example `MetalHttpClient` ephemeral
-    /// ports `49_152..=65_535`).
+    /// Optional inclusive `(start, end)` destination port range for outbound
+    /// TCP/UDP client sockets (default `49_152..=65_535`).
     pub client_ephemeral_range: Option<(u16, u16)>,
+    /// Partition `client_ephemeral_range` into disjoint contiguous slices across
+    /// all `Q` active RSS cores (`0..Q`) so AP RSS cores can drive outbound
+    /// client sockets directly. When `false`, all ephemeral replies steer to Core 0.
+    pub partition_ephemeral_ports: bool,
     /// Up to 4 additional IPv4 UDP destination ports steered to Core 0 (for
     /// example cluster SWIM `:7946` and Raft `:7947`). `0` entries are ignored.
     pub extra_udp_ports: [u16; 4],
@@ -418,14 +430,15 @@ impl Default for RssSteerConfig {
 }
 
 impl RssSteerConfig {
-    /// Default RSS steering covering DHCPv4 (`udp/68`) and `MetalHttpClient`
+    /// Default RSS steering covering DHCPv4 (`udp/68`) and per-core partitioned
     /// ephemeral client ports (`tcp+udp/49152..=65535`).
     #[inline]
     #[must_use]
     pub const fn default_client_steering() -> Self {
         Self {
             steer_dhcp_client: true,
-            client_ephemeral_range: Some((49_152, 65_535)),
+            client_ephemeral_range: Some(DEFAULT_EPHEMERAL_PORT_RANGE),
+            partition_ephemeral_ports: true,
             extra_udp_ports: [0; 4],
         }
     }
@@ -438,17 +451,97 @@ impl RssSteerConfig {
         self
     }
 
+    /// Controls whether `client_ephemeral_range` is partitioned across all `Q`
+    /// RSS cores (`true`, default) or routed exclusively to Core 0 (`false`).
+    #[inline]
+    #[must_use]
+    pub const fn with_partitioned_ephemeral_ports(mut self, enabled: bool) -> Self {
+        self.partition_ephemeral_ports = enabled;
+        self
+    }
+
+    /// Computes the disjoint inclusive ephemeral port slice owned by `core_id`
+    /// (`0..num_cores`) inside `range`.
+    ///
+    /// Exact inverse of [`Self::owner_core_for_port`]: every port in `range`
+    /// maps to exactly one core with zero gaps and zero overlap.
+    #[inline]
+    #[must_use]
+    pub const fn ephemeral_range_for_core(
+        range: (u16, u16),
+        core_id: usize,
+        num_cores: usize,
+    ) -> (u16, u16) {
+        let (start, end) = range;
+        if num_cores <= 1 || start >= end {
+            return (start, end);
+        }
+        let total = (end as usize) - (start as usize) + 1;
+        let clamped_core = if core_id >= num_cores {
+            num_cores - 1
+        } else {
+            core_id
+        };
+        let stride = total / num_cores;
+        if stride == 0 {
+            let p = start.saturating_add(clamped_core as u16);
+            let clamped_p = if p > end { end } else { p };
+            return (clamped_p, clamped_p);
+        }
+        let c_start = (start as usize) + clamped_core * stride;
+        let c_end = if clamped_core + 1 == num_cores {
+            end as usize
+        } else {
+            c_start + stride - 1
+        };
+        (c_start as u16, c_end as u16)
+    }
+
+    /// Resolves which RSS core (`0..num_cores`) owns outbound ephemeral `port`
+    /// inside `range`, returning `None` if `port` lies outside `range`.
+    #[inline]
+    #[must_use]
+    pub const fn owner_core_for_port(
+        range: (u16, u16),
+        port: u16,
+        num_cores: usize,
+    ) -> Option<usize> {
+        let (start, end) = range;
+        if port < start || port > end {
+            return None;
+        }
+        if num_cores <= 1 {
+            return Some(0);
+        }
+        let total = (end as usize) - (start as usize) + 1;
+        let offset = (port as usize) - (start as usize);
+        let stride = total / num_cores;
+        if stride == 0 {
+            let idx = if offset >= num_cores {
+                num_cores - 1
+            } else {
+                offset
+            };
+            return Some(idx);
+        }
+        let idx = offset / stride;
+        Some(if idx >= num_cores { num_cores - 1 } else { idx })
+    }
+
     /// Classifies raw Ethernet `frame` in O(1) without allocating, returning
-    /// `true` if it belongs to Core 0's control/client sockets.
+    /// `true` if it matches any steered control or ephemeral client rule.
     #[inline]
     #[must_use]
     pub fn should_steer(&self, frame: &[u8]) -> bool {
-        should_steer_ipv4_frame(
+        classify_steer_target_ipv4(
             frame,
             self.steer_dhcp_client,
             self.client_ephemeral_range,
             self.extra_udp_ports,
+            self.partition_ephemeral_ports,
+            1,
         )
+        .is_some()
     }
 }
 
@@ -487,87 +580,128 @@ fn unpack_ephemeral_range(packed: u32) -> Option<(u16, u16)> {
     }
 }
 
-/// Pure O(1) Ethernet/IPv4/L4 packet classifier for RSS steering.
+/// Pure O(1) Ethernet/IPv4/L4 packet classifier returning the owning RSS core
+/// index (`Some(core_id)`) for DHCPv4, control-plane UDP, and client ephemeral
+/// replies, or `None` for local server-port traffic.
 #[inline]
-pub(crate) fn should_steer_ipv4_frame(
+pub(crate) fn classify_steer_target_ipv4(
     frame: &[u8],
     steer_dhcp_client: bool,
     client_ephemeral_range: Option<(u16, u16)>,
     extra_udp_ports: [u16; 4],
-) -> bool {
+    partition_ephemeral_ports: bool,
+    num_cores: usize,
+) -> Option<usize> {
     if frame.len() < 14 + 20 + 4 {
-        return false;
+        return None;
     }
     // EtherType must be IPv4 (`0x0800`).
     if frame[12] != 0x08 || frame[13] != 0x00 {
-        return false;
+        return None;
     }
     let ver_ihl = frame[14];
     if (ver_ihl >> 4) != 4 {
-        return false;
+        return None;
     }
     let ihl = usize::from(ver_ihl & 0x0F) * 4;
     if ihl < 20 || 14 + ihl + 4 > frame.len() {
-        return false;
+        return None;
     }
     // Non-initial IPv4 fragments do not carry an L4 destination port header.
     let frag_off = u16::from_be_bytes([frame[20], frame[21]]) & 0x1FFF;
     if frag_off != 0 {
-        return false;
+        return None;
     }
     let proto = frame[23];
     if proto != 6 && proto != 17 {
-        return false;
+        return None;
     }
     let l4 = 14 + ihl;
     let dst_port = u16::from_be_bytes([frame[l4 + 2], frame[l4 + 3]]);
 
     if proto == 17 {
         if steer_dhcp_client && dst_port == 68 {
-            return true;
+            return Some(0);
         }
         if dst_port != 0 && extra_udp_ports.contains(&dst_port) {
-            return true;
+            return Some(0);
         }
     }
-    if let Some((start, end)) = client_ephemeral_range
-        && dst_port >= start
-        && dst_port <= end
+    if let Some(range) = client_ephemeral_range
+        && dst_port >= range.0
+        && dst_port <= range.1
     {
-        return true;
+        if partition_ephemeral_ports && num_cores > 1 {
+            return RssSteerConfig::owner_core_for_port(range, dst_port, num_cores);
+        }
+        return Some(0);
     }
-    false
+    None
 }
 
-/// Lock-free shared RSS steering filter & telemetry shared between Core 0 and
-/// secondary RSS worker cores (`1..Q`).
+/// Lock-free shared RSS steering filter & telemetry shared across all active
+/// RSS cores (`0..Q`).
 ///
 /// Allows Core 0 to update steered UDP control-plane ports atomically after
-/// loading runtime boot configuration (for example IMDSv2 `user_data`).
+/// loading runtime boot configuration (for example IMDSv2 `user_data`), while
+/// routing per-core partitioned outbound client ephemeral replies directly to
+/// their owning core (`0..Q`).
 #[derive(Debug)]
 pub struct SharedRssSteer {
     steer_dhcp_client: AtomicBool,
     ephemeral_packed: AtomicU32,
+    partition_ephemeral_ports: AtomicBool,
+    num_cores: AtomicUsize,
     extra_udp_packed: AtomicU64,
     steered_frames: AtomicU64,
     steered_drops: AtomicU64,
 }
 
 impl SharedRssSteer {
-    /// Creates a new [`SharedRssSteer`] initialized from `config`.
+    /// Creates a new [`SharedRssSteer`] initialized from `config` (single-core
+    /// view until paired with [`Self::with_core_count`] or [`MetalNetPool`]).
     #[must_use]
     pub fn new(config: RssSteerConfig) -> Self {
+        Self::with_core_count(config, 1)
+    }
+
+    /// Creates a new [`SharedRssSteer`] initialized from `config` across
+    /// `num_cores` active RSS queues (`>= 1`).
+    #[must_use]
+    pub fn with_core_count(config: RssSteerConfig, num_cores: usize) -> Self {
         Self {
             steer_dhcp_client: AtomicBool::new(config.steer_dhcp_client),
             ephemeral_packed: AtomicU32::new(pack_ephemeral_range(config.client_ephemeral_range)),
+            partition_ephemeral_ports: AtomicBool::new(config.partition_ephemeral_ports),
+            num_cores: AtomicUsize::new(num_cores.max(1)),
             extra_udp_packed: AtomicU64::new(pack_udp_ports(config.extra_udp_ports)),
             steered_frames: AtomicU64::new(0),
             steered_drops: AtomicU64::new(0),
         }
     }
 
+    /// Number of active RSS queues participating in steering (`>= 1`).
+    #[inline]
+    #[must_use]
+    pub fn core_count(&self) -> usize {
+        self.num_cores.load(Ordering::Acquire).max(1)
+    }
+
+    /// Returns the disjoint inclusive ephemeral port range owned by `core_id`.
+    #[inline]
+    #[must_use]
+    pub fn ephemeral_range_for_core(&self, core_id: usize) -> (u16, u16) {
+        let range = unpack_ephemeral_range(self.ephemeral_packed.load(Ordering::Acquire))
+            .unwrap_or(DEFAULT_EPHEMERAL_PORT_RANGE);
+        if self.partition_ephemeral_ports.load(Ordering::Acquire) {
+            RssSteerConfig::ephemeral_range_for_core(range, core_id, self.core_count())
+        } else {
+            range
+        }
+    }
+
     /// Atomically updates the steered extra IPv4 UDP destination ports across
-    /// all secondary RSS worker cores.
+    /// all RSS cores.
     #[inline]
     pub fn set_extra_udp_ports(&self, ports: [u16; 4]) {
         self.extra_udp_packed
@@ -581,17 +715,28 @@ impl SharedRssSteer {
             .store(pack_ephemeral_range(range), Ordering::Release);
     }
 
-    /// Returns `true` if raw Ethernet `frame` matches the active steering rules.
+    /// Classifies raw Ethernet `frame`, returning `Some(owner_core)` if the
+    /// packet belongs to a specific RSS core (`0..Q`), or `None` if it is
+    /// regular server-port traffic belonging to whichever core received it.
     #[inline]
     #[must_use]
-    pub fn should_steer(&self, frame: &[u8]) -> bool {
+    pub fn target_core(&self, frame: &[u8]) -> Option<usize> {
         let dhcp = self.steer_dhcp_client.load(Ordering::Relaxed);
         let eph = unpack_ephemeral_range(self.ephemeral_packed.load(Ordering::Acquire));
         let udp = unpack_udp_ports(self.extra_udp_packed.load(Ordering::Acquire));
-        should_steer_ipv4_frame(frame, dhcp, eph, udp)
+        let part = self.partition_ephemeral_ports.load(Ordering::Acquire);
+        let cores = self.num_cores.load(Ordering::Acquire).max(1);
+        classify_steer_target_ipv4(frame, dhcp, eph, udp, part, cores)
     }
 
-    /// Total frames successfully steered from secondary queues to Core 0.
+    /// Returns `true` if raw Ethernet `frame` matches any steering rule.
+    #[inline]
+    #[must_use]
+    pub fn should_steer(&self, frame: &[u8]) -> bool {
+        self.target_core(frame).is_some()
+    }
+
+    /// Total frames successfully steered across RSS cores.
     #[inline]
     #[must_use]
     pub fn steered_frames(&self) -> u64 {
@@ -1136,15 +1281,17 @@ fn build_synthetic_arp_reply(
     f
 }
 
-/// Secondary-queue [`smoltcp::phy::Device`] wrapper that snoops ARP AND
-/// intercepts frames matching [`SharedRssSteer`] before the secondary `smoltcp`
-/// interface can emit spurious TCP RST or ICMP Port Unreachable replies.
+/// Per-queue [`smoltcp::phy::Device`] wrapper that snoops ARP AND intercepts
+/// frames owned by another RSS core (`target_core != local_core`) before the
+/// local `smoltcp` interface can emit spurious TCP RST or ICMP Port Unreachable
+/// replies.
 struct RssSteerDevice<'a> {
     nic: &'a mut MetalNetSmoltcp,
+    local_core: usize,
     shared: &'a SharedIpConfig,
     subnet: Option<Ipv4Cidr>,
     steer: &'a SharedRssSteer,
-    steer_tx: &'a MetalSender<Vec<u8>>,
+    steer_txs: &'a [MetalSender<Vec<u8>>],
     steered_in_pass: &'a mut usize,
 }
 
@@ -1164,9 +1311,12 @@ impl Device for RssSteerDevice<'_> {
     ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
         let (rx, tx) = self.nic.receive(timestamp)?;
         let frame = rx.as_slice();
-        if self.steer.should_steer(frame) {
+        if let Some(target_core) = self.steer.target_core(frame)
+            && target_core != self.local_core
+            && let Some(target_tx) = self.steer_txs.get(target_core)
+        {
             snoop_ethernet_arp(frame, self.shared, self.subnet);
-            match self.steer_tx.try_send(frame.to_vec()) {
+            match target_tx.try_send(frame.to_vec()) {
                 Ok(()) => self.steer.record_steered(),
                 Err(_) => self.steer.record_drop(),
             }
@@ -1304,10 +1454,12 @@ pub struct MetalNetStack<'a> {
     sockets: SocketSet<'a>,
     dhcp_handle: Option<SocketHandle>,
     shared_ip: Option<Arc<SharedIpConfig>>,
+    local_core: usize,
+    ephemeral_port_range: (u16, u16),
     shared_steer: Option<Arc<SharedRssSteer>>,
     steer_rx: Option<MetalReceiver<Vec<u8>>>,
     steered_staged: Option<Vec<u8>>,
-    steer_tx: Option<MetalSender<Vec<u8>>>,
+    steer_txs: Option<Arc<[MetalSender<Vec<u8>>]>>,
     observed_ip_version: u64,
     observed_arp_version: u64,
     irq_slot: u8,
@@ -1354,16 +1506,22 @@ impl<'a> MetalNetStack<'a> {
         let iface = Interface::new(iface_cfg, &mut nic, SmolInstant::from_micros(0));
         let mut sockets = SocketSet::new(vec![]);
         let dhcp_handle = Some(sockets.add(dhcpv4::Socket::new()));
+        let default_eph = config
+            .rss_steer
+            .and_then(|r| r.client_ephemeral_range)
+            .unwrap_or(DEFAULT_EPHEMERAL_PORT_RANGE);
         Self {
             nic,
             iface,
             sockets,
             dhcp_handle,
             shared_ip,
+            local_core: 0,
+            ephemeral_port_range: default_eph,
             shared_steer: None,
             steer_rx: None,
             steered_staged: None,
-            steer_tx: None,
+            steer_txs: None,
             observed_ip_version: 0,
             observed_arp_version: 0,
             irq_slot: config.irq_slot,
@@ -1378,22 +1536,18 @@ impl<'a> MetalNetStack<'a> {
         }
     }
 
-    fn attach_primary_steer(
+    fn attach_steer_mesh(
         &mut self,
+        local_core: usize,
         shared_steer: Arc<SharedRssSteer>,
         steer_rx: MetalReceiver<Vec<u8>>,
+        steer_txs: Arc<[MetalSender<Vec<u8>>]>,
     ) {
+        self.local_core = local_core;
+        self.ephemeral_port_range = shared_steer.ephemeral_range_for_core(local_core);
         self.shared_steer = Some(shared_steer);
         self.steer_rx = Some(steer_rx);
-    }
-
-    fn attach_worker_steer(
-        &mut self,
-        shared_steer: Arc<SharedRssSteer>,
-        steer_tx: MetalSender<Vec<u8>>,
-    ) {
-        self.shared_steer = Some(shared_steer);
-        self.steer_tx = Some(steer_tx);
+        self.steer_txs = Some(steer_txs);
     }
 
     /// Wraps a secondary per-core RSS queue (`queue_index >= 1`) in a lock-free
@@ -1418,10 +1572,12 @@ impl<'a> MetalNetStack<'a> {
             sockets,
             dhcp_handle: None,
             shared_ip: Some(shared_ip),
+            local_core: 0,
+            ephemeral_port_range: DEFAULT_EPHEMERAL_PORT_RANGE,
             shared_steer: None,
             steer_rx: None,
             steered_staged: None,
-            steer_tx: None,
+            steer_txs: None,
             observed_ip_version: 0,
             observed_arp_version: 0,
             irq_slot,
@@ -1476,6 +1632,14 @@ impl<'a> MetalNetStack<'a> {
         &mut self,
     ) -> (&mut smoltcp::iface::Context, &mut SocketSet<'a>) {
         (self.iface.context(), &mut self.sockets)
+    }
+
+    /// Inclusive outbound ephemeral TCP/UDP client port range owned by this
+    /// stack's core (`49_152..=65_535` on single-queue hardware, or this core's
+    /// disjoint RSS partition under multi-queue [`MetalNetPool`]).
+    #[inline]
+    pub const fn ephemeral_port_range(&self) -> (u16, u16) {
+        self.ephemeral_port_range
     }
 
     /// Primary IPv4 DNS resolver learned via DHCPv4 (or synced from Core 0), if any.
@@ -1778,19 +1942,21 @@ impl<'a> MetalNetStack<'a> {
     fn drain_nic_ingress_inner(&mut self, ts: SmolInstant) -> bool {
         let subnet = self.leased_ip;
         let mut socket_changed = false;
-        if let (Some(shared), Some(steer), Some(steer_tx)) = (
+        if let (Some(shared), Some(steer), Some(steer_txs)) = (
             self.shared_ip.as_deref(),
             self.shared_steer.as_deref(),
-            self.steer_tx.as_ref(),
+            self.steer_txs.as_deref(),
         ) {
+            let local_core = self.local_core;
             for _ in 0..MAX_INGRESS_BURST {
                 let mut steered_in_pass = 0usize;
                 let mut dev = RssSteerDevice {
                     nic: &mut self.nic,
+                    local_core,
                     shared,
                     subnet,
                     steer,
-                    steer_tx,
+                    steer_txs,
                     steered_in_pass: &mut steered_in_pass,
                 };
                 match self
@@ -2058,12 +2224,14 @@ impl<'a> MetalNetStack<'a> {
 #[derive(Debug)]
 pub struct MetalNetWorkerSpec {
     nic: MetalNetSmoltcp,
+    local_core: usize,
     irq_slot: u8,
     random_seed: u64,
     poll_fallback_interval: Duration,
     shared_ip: Arc<SharedIpConfig>,
     shared_steer: Option<Arc<SharedRssSteer>>,
-    steer_tx: Option<MetalSender<Vec<u8>>>,
+    steer_rx: Option<MetalReceiver<Vec<u8>>>,
+    steer_txs: Option<Arc<[MetalSender<Vec<u8>>]>>,
 }
 
 impl MetalNetWorkerSpec {
@@ -2088,8 +2256,10 @@ impl MetalNetWorkerSpec {
             self.poll_fallback_interval,
             self.shared_ip,
         );
-        if let (Some(shared_steer), Some(steer_tx)) = (self.shared_steer, self.steer_tx) {
-            stack.attach_worker_steer(shared_steer, steer_tx);
+        if let (Some(shared_steer), Some(steer_rx), Some(steer_txs)) =
+            (self.shared_steer, self.steer_rx, self.steer_txs)
+        {
+            stack.attach_steer_mesh(self.local_core, shared_steer, steer_rx, steer_txs);
         }
         stack
     }
@@ -2145,15 +2315,24 @@ impl<'a> MetalNetPool<'a> {
         );
 
         let extra_vec: Vec<MetalNetSmoltcp> = extra_nics.into_iter().map(Into::into).collect();
-        let (shared_rss_steer, steer_tx) = if !extra_vec.is_empty()
+        let total_queues = 1 + extra_vec.len();
+        let (shared_rss_steer, steer_txs, mut worker_rxs) = if total_queues >= 2
             && let Some(steer_cfg) = base_config.rss_steer
         {
-            let shared_steer = Arc::new(SharedRssSteer::new(steer_cfg));
-            let (tx, rx) = metal_channel::<Vec<u8>>(RSS_STEER_QUEUE_CAP);
-            primary.attach_primary_steer(Arc::clone(&shared_steer), rx);
-            (Some(shared_steer), Some(tx))
+            let shared_steer = Arc::new(SharedRssSteer::with_core_count(steer_cfg, total_queues));
+            let mut txs = Vec::with_capacity(total_queues);
+            let mut rxs = Vec::with_capacity(total_queues);
+            for _ in 0..total_queues {
+                let (tx, rx) = metal_channel::<Vec<u8>>(RSS_STEER_QUEUE_CAP);
+                txs.push(tx);
+                rxs.push(Some(rx));
+            }
+            let txs_arc: Arc<[MetalSender<Vec<u8>>]> = Arc::from(txs);
+            let rx0 = rxs[0].take().expect("core 0 steer rx");
+            primary.attach_steer_mesh(0, Arc::clone(&shared_steer), rx0, Arc::clone(&txs_arc));
+            (Some(shared_steer), Some(txs_arc), rxs)
         } else {
-            (None, None)
+            (None, None, Vec::new())
         };
 
         let mut workers = Vec::with_capacity(extra_vec.len());
@@ -2168,14 +2347,17 @@ impl<'a> MetalNetPool<'a> {
             let worker_seed = base_config
                 .random_seed
                 .wrapping_add((queue_num as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let steer_rx = worker_rxs.get_mut(queue_num).and_then(Option::take);
             workers.push(MetalNetWorkerSpec {
                 nic,
+                local_core: queue_num,
                 irq_slot,
                 random_seed: worker_seed,
                 poll_fallback_interval: base_config.poll_fallback_interval,
                 shared_ip: Arc::clone(&shared_ip),
                 shared_steer: shared_rss_steer.as_ref().map(Arc::clone),
-                steer_tx: steer_tx.clone(),
+                steer_rx,
+                steer_txs: steer_txs.as_ref().map(Arc::clone),
             });
         }
 
