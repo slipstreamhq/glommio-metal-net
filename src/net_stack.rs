@@ -20,6 +20,7 @@
 
 use alloc::{collections::BTreeMap, sync::Arc, vec, vec::Vec};
 use core::{
+    cell::Cell,
     fmt,
     future::Future,
     pin::Pin,
@@ -46,7 +47,10 @@ use smoltcp::{
         },
     },
     time::Instant as SmolInstant,
-    wire::{EthernetAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address, Ipv4Cidr},
+    wire::{
+        EthernetAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address, Ipv4Cidr, Ipv6Address,
+        Ipv6Cidr,
+    },
 };
 
 use glommio_metal_drivers::IoTopologyPlan;
@@ -94,11 +98,227 @@ const fn unpack_mac_valid(packed: u64) -> Option<[u8; 6]> {
     ])
 }
 
-/// Lock-free single-writer / multi-reader IPv4 configuration plus peer ARP
-/// table shared between Core 0's DHCPv4/primary [`MetalNetStack`] and secondary
+/// Derives the RFC 4291 modified EUI-64 IPv6 link-local address (`fe80::/64`)
+/// from a 6-byte Ethernet MAC address.
+#[inline]
+#[must_use]
+pub const fn eui64_link_local(mac: [u8; 6]) -> Ipv6Address {
+    Ipv6Address::from_octets([
+        0xFE,
+        0x80,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        mac[0] ^ 0x02,
+        mac[1],
+        mac[2],
+        0xFF,
+        0xFE,
+        mac[3],
+        mac[4],
+        mac[5],
+    ])
+}
+
+/// Derives an RFC 4862 SLAAC IPv6 unicast address by combining the top 64 bits
+/// of `prefix` with the modified EUI-64 interface identifier of `mac`.
+#[inline]
+#[must_use]
+pub const fn eui64_slaac_address(prefix: Ipv6Address, mac: [u8; 6]) -> Ipv6Address {
+    let p = prefix.octets();
+    Ipv6Address::from_octets([
+        p[0],
+        p[1],
+        p[2],
+        p[3],
+        p[4],
+        p[5],
+        p[6],
+        p[7],
+        mac[0] ^ 0x02,
+        mac[1],
+        mac[2],
+        0xFF,
+        0xFE,
+        mac[3],
+        mac[4],
+        mac[5],
+    ])
+}
+
+/// Optional static IPv6 configuration applied immediately at boot (bypassing SLAAC).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StaticIpv6Config {
+    /// Static IPv6 address and prefix length (for example `fd00::10/64`).
+    pub cidr: Ipv6Cidr,
+    /// Optional default IPv6 gateway (typically the router's link-local address).
+    pub gateway: Option<Ipv6Address>,
+}
+
+/// Parsed RFC 4861 ICMPv6 Router Advertisement summary used for SLAAC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlaacRouterAdvert {
+    /// Source link-local IPv6 address of the advertising router.
+    pub router: Ipv6Address,
+    /// Advertised default router lifetime in seconds (`0` means do not use as default router).
+    pub router_lifetime_secs: u16,
+    /// First autonomous (`A = 1`) `/64` non-link-local prefix option advertised, if any.
+    pub prefix: Option<Ipv6Cidr>,
+}
+
+/// Builds a 70-byte Ethernet + IPv6 + ICMPv6 Router Solicitation frame
+/// (`fe80::eui64 -> ff02::2`, hop limit `255`, Source Link-Layer Address option)
+/// conforming to RFC 4861 §4.1 and RFC 8200 §8.1.
+#[must_use]
+pub fn build_icmpv6_router_solicit(src_mac: [u8; 6]) -> [u8; 70] {
+    let mut f = [0u8; 70];
+    // Ethernet header: multicast MAC for ff02::2 (`33:33:00:00:00:02`), EtherType 0x86DD.
+    f[0..6].copy_from_slice(&[0x33, 0x33, 0x00, 0x00, 0x00, 0x02]);
+    f[6..12].copy_from_slice(&src_mac);
+    f[12] = 0x86;
+    f[13] = 0xDD;
+
+    // IPv6 header (40 bytes at 14..54): version 6, payload_len 16, Next Header 58, Hop Limit 255.
+    f[14] = 0x60;
+    f[18..20].copy_from_slice(&16u16.to_be_bytes());
+    f[20] = 58; // ICMPv6
+    f[21] = 255; // Mandatory RFC 4861 hop limit
+    let src_ip = eui64_link_local(src_mac).octets();
+    let dst_ip = [0xFF, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02];
+    f[22..38].copy_from_slice(&src_ip);
+    f[38..54].copy_from_slice(&dst_ip);
+
+    // ICMPv6 Router Solicitation (16 bytes at 54..70): Type 133, Code 0, SLLA option.
+    f[54] = 133;
+    f[55] = 0;
+    // Option Type 1 (Source Link-Layer Address), Length 1 (8 bytes), MAC.
+    f[62] = 1;
+    f[63] = 1;
+    f[64..70].copy_from_slice(&src_mac);
+
+    // RFC 8200 §8.1 ICMPv6 checksum over IPv6 pseudo-header + ICMPv6 payload.
+    let mut sum = 16u32 + 58u32;
+    let mut off = 22usize;
+    while off < 54 {
+        sum += u32::from(u16::from_be_bytes([f[off], f[off + 1]]));
+        off += 2;
+    }
+    off = 54;
+    while off < 70 {
+        sum += u32::from(u16::from_be_bytes([f[off], f[off + 1]]));
+        off += 2;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    let csum = !(sum as u16);
+    f[56..58].copy_from_slice(&csum.to_be_bytes());
+    f
+}
+
+/// Validates and parses an incoming Ethernet + IPv6 + ICMPv6 Router Advertisement
+/// frame per RFC 4861 §6.1.2, extracting the router link-local address, lifetime,
+/// and first autonomous `/64` prefix option.
+#[must_use]
+pub fn parse_icmpv6_router_advert(frame: &[u8]) -> Option<SlaacRouterAdvert> {
+    if frame.len() < 14 + 40 + 16 {
+        return None;
+    }
+    if frame[12] != 0x86 || frame[13] != 0xDD {
+        return None;
+    }
+    if (frame[14] >> 4) != 6 || frame[20] != 58 || frame[21] != 255 {
+        return None;
+    }
+    let payload_len = usize::from(u16::from_be_bytes([frame[18], frame[19]]));
+    if payload_len < 16 || 54 + payload_len > frame.len() {
+        return None;
+    }
+    // RFC 4861 §6.1.2: RA source address MUST be link-local (`fe80::/10`).
+    if frame[22] != 0xFE || (frame[23] & 0xC0) != 0x80 {
+        return None;
+    }
+    // ICMPv6 Type 134 (Router Advertisement), Code 0.
+    if frame[54] != 134 || frame[55] != 0 {
+        return None;
+    }
+    let mut src_octets = [0u8; 16];
+    src_octets.copy_from_slice(&frame[22..38]);
+    let router = Ipv6Address::from_octets(src_octets);
+    let router_lifetime_secs = u16::from_be_bytes([frame[60], frame[61]]);
+
+    let end = 54 + payload_len;
+    let mut off = 54 + 16;
+    let mut prefix: Option<Ipv6Cidr> = None;
+    while off + 2 <= end {
+        let opt_type = frame[off];
+        let opt_len_units = usize::from(frame[off + 1]);
+        if opt_len_units == 0 {
+            return None;
+        }
+        let opt_bytes = opt_len_units * 8;
+        if off + opt_bytes > end {
+            return None;
+        }
+        // Prefix Information Option (Type 3, Length 4 = 32 bytes).
+        if prefix.is_none() && opt_type == 3 && opt_bytes == 32 {
+            let prefix_len = frame[off + 2];
+            let flags = frame[off + 3];
+            let valid_lifetime = u32::from_be_bytes([
+                frame[off + 4],
+                frame[off + 5],
+                frame[off + 6],
+                frame[off + 7],
+            ]);
+            // Autonomous flag (`0x40`), `/64` prefix, non-zero valid lifetime.
+            if (flags & 0x40) != 0 && prefix_len == 64 && valid_lifetime > 0 {
+                let mut p_octets = [0u8; 16];
+                p_octets.copy_from_slice(&frame[off + 16..off + 32]);
+                let p_addr = Ipv6Address::from_octets(p_octets);
+                if !p_addr.is_unspecified()
+                    && !p_addr.is_multicast()
+                    && !p_addr.is_unicast_link_local()
+                {
+                    prefix = Some(Ipv6Cidr::new(p_addr, prefix_len));
+                }
+            }
+        }
+        off += opt_bytes;
+    }
+
+    Some(SlaacRouterAdvert {
+        router,
+        router_lifetime_secs,
+        prefix,
+    })
+}
+
+#[inline]
+const fn split_ipv6_u64(addr: Ipv6Address) -> (u64, u64) {
+    let b = addr.octets();
+    let hi = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+    let lo = u64::from_be_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+    (hi, lo)
+}
+
+#[inline]
+const fn join_ipv6_u64(hi: u64, lo: u64) -> Ipv6Address {
+    let h = hi.to_be_bytes();
+    let l = lo.to_be_bytes();
+    Ipv6Address::from_octets([
+        h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], l[0], l[1], l[2], l[3], l[4], l[5], l[6],
+        l[7],
+    ])
+}
+
+/// Lock-free single-writer / multi-reader IPv4/IPv6 configuration plus peer ARP
+/// table shared between Core 0's DHCPv4/SLAAC primary [`MetalNetStack`] and secondary
 /// per-core RSS [`MetalNetStack`] workers in [`MetalNetPool`].
 ///
-/// Uses an even/odd seqlock version counter for IPv4 lease updates and atomic
+/// Uses even/odd seqlock version counters for IPv4 and IPv6 lease updates and atomic
 /// peer `(IPv4, MAC)` slots so L2 ARP replies that RSS routes exclusively to
 /// Queue 0 propagate lock-free to all secondary RSS `smoltcp` stacks.
 #[derive(Debug)]
@@ -111,6 +331,14 @@ pub struct SharedIpConfig {
     gateway_be: AtomicU32,
     has_dns: AtomicBool,
     dns_be: AtomicU32,
+    ipv6_version: AtomicU64,
+    has_ipv6: AtomicBool,
+    ipv6_hi: AtomicU64,
+    ipv6_lo: AtomicU64,
+    ipv6_prefix_len: AtomicU8,
+    has_ipv6_gateway: AtomicBool,
+    ipv6_gateway_hi: AtomicU64,
+    ipv6_gateway_lo: AtomicU64,
     arp_version: AtomicU64,
     arp_next: AtomicU8,
     arp_ip: [AtomicU32; SHARED_ARP_SLOTS],
@@ -135,6 +363,14 @@ impl SharedIpConfig {
             gateway_be: AtomicU32::new(0),
             has_dns: AtomicBool::new(false),
             dns_be: AtomicU32::new(0),
+            ipv6_version: AtomicU64::new(0),
+            has_ipv6: AtomicBool::new(false),
+            ipv6_hi: AtomicU64::new(0),
+            ipv6_lo: AtomicU64::new(0),
+            ipv6_prefix_len: AtomicU8::new(0),
+            has_ipv6_gateway: AtomicBool::new(false),
+            ipv6_gateway_hi: AtomicU64::new(0),
+            ipv6_gateway_lo: AtomicU64::new(0),
             arp_version: AtomicU64::new(0),
             arp_next: AtomicU8::new(0),
             arp_ip: [
@@ -320,6 +556,78 @@ impl SharedIpConfig {
             core::hint::spin_loop();
         }
     }
+
+    /// Publishes an active global/ULA IPv6 CIDR and optional default gateway from Core 0.
+    pub fn publish_ipv6(&self, cidr: Ipv6Cidr, gateway: Option<Ipv6Address>) {
+        self.ipv6_version.fetch_add(1, Ordering::Release);
+        let (hi, lo) = split_ipv6_u64(cidr.address());
+        self.ipv6_hi.store(hi, Ordering::Relaxed);
+        self.ipv6_lo.store(lo, Ordering::Relaxed);
+        self.ipv6_prefix_len
+            .store(cidr.prefix_len(), Ordering::Relaxed);
+        match gateway {
+            Some(gw) => {
+                let (ghi, glo) = split_ipv6_u64(gw);
+                self.ipv6_gateway_hi.store(ghi, Ordering::Relaxed);
+                self.ipv6_gateway_lo.store(glo, Ordering::Relaxed);
+                self.has_ipv6_gateway.store(true, Ordering::Relaxed);
+            }
+            None => {
+                self.has_ipv6_gateway.store(false, Ordering::Relaxed);
+            }
+        }
+        self.has_ipv6.store(true, Ordering::Relaxed);
+        self.ipv6_version.fetch_add(1, Ordering::Release);
+    }
+
+    /// Clears the published global/ULA IPv6 configuration.
+    pub fn clear_ipv6(&self) {
+        self.ipv6_version.fetch_add(1, Ordering::Release);
+        self.has_ipv6.store(false, Ordering::Relaxed);
+        self.has_ipv6_gateway.store(false, Ordering::Relaxed);
+        self.ipv6_version.fetch_add(1, Ordering::Release);
+    }
+
+    /// Current IPv6 seqlock version (even when stable).
+    #[inline]
+    pub fn ipv6_version(&self) -> u64 {
+        self.ipv6_version.load(Ordering::Acquire)
+    }
+
+    /// Reads a consistent `(version, Option<(Ipv6Cidr, Option<Ipv6Address>)>)`
+    /// snapshot without locking.
+    pub fn ipv6_snapshot(&self) -> (u64, Option<(Ipv6Cidr, Option<Ipv6Address>)>) {
+        loop {
+            let v1 = self.ipv6_version.load(Ordering::Acquire);
+            if (v1 & 1) != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            let val = if self.has_ipv6.load(Ordering::Relaxed) {
+                let addr = join_ipv6_u64(
+                    self.ipv6_hi.load(Ordering::Relaxed),
+                    self.ipv6_lo.load(Ordering::Relaxed),
+                );
+                let prefix = self.ipv6_prefix_len.load(Ordering::Relaxed);
+                let gw = if self.has_ipv6_gateway.load(Ordering::Relaxed) {
+                    Some(join_ipv6_u64(
+                        self.ipv6_gateway_hi.load(Ordering::Relaxed),
+                        self.ipv6_gateway_lo.load(Ordering::Relaxed),
+                    ))
+                } else {
+                    None
+                };
+                Some((Ipv6Cidr::new(addr, prefix), gw))
+            } else {
+                None
+            };
+            let v2 = self.ipv6_version.load(Ordering::Acquire);
+            if v1 == v2 {
+                return (v1, val);
+            }
+            core::hint::spin_loop();
+        }
+    }
 }
 
 /// Optional static IPv4 configuration applied if DHCPv4 does not lease an
@@ -418,9 +726,12 @@ pub struct RssSteerConfig {
     /// all `Q` active RSS cores (`0..Q`) so AP RSS cores can drive outbound
     /// client sockets directly. When `false`, all ephemeral replies steer to Core 0.
     pub partition_ephemeral_ports: bool,
-    /// Up to 4 additional IPv4 UDP destination ports steered to Core 0 (for
-    /// example cluster SWIM `:7946` and Raft `:7947`). `0` entries are ignored.
+    /// Up to 4 additional IPv4/IPv6 UDP destination ports steered to Core 0 (for
+    /// example cluster SWIM `:7946`, Raft `:7947`, or QUIC mux). `0` entries are ignored.
     pub extra_udp_ports: [u16; 4],
+    /// Up to 4 additional IPv4/IPv6 TCP destination ports steered to Core 0 (for
+    /// example 1-port `TcpMux` / `MtlsMux` cluster peer sockets). `0` entries are ignored.
+    pub extra_tcp_ports: [u16; 4],
 }
 
 impl Default for RssSteerConfig {
@@ -430,8 +741,8 @@ impl Default for RssSteerConfig {
 }
 
 impl RssSteerConfig {
-    /// Default RSS steering covering DHCPv4 (`udp/68`) and per-core partitioned
-    /// ephemeral client ports (`tcp+udp/49152..=65535`).
+    /// Default RSS steering covering DHCPv4 (`udp/68`), ICMPv6 Router Advertisements,
+    /// and per-core partitioned ephemeral client ports (`tcp+udp/49152..=65535`).
     #[inline]
     #[must_use]
     pub const fn default_client_steering() -> Self {
@@ -440,14 +751,23 @@ impl RssSteerConfig {
             client_ephemeral_range: Some(DEFAULT_EPHEMERAL_PORT_RANGE),
             partition_ephemeral_ports: true,
             extra_udp_ports: [0; 4],
+            extra_tcp_ports: [0; 4],
         }
     }
 
-    /// Configures up to 4 additional IPv4 UDP destination ports steered to Core 0.
+    /// Configures up to 4 additional IPv4/IPv6 UDP destination ports steered to Core 0.
     #[inline]
     #[must_use]
     pub const fn with_extra_udp_ports(mut self, ports: [u16; 4]) -> Self {
         self.extra_udp_ports = ports;
+        self
+    }
+
+    /// Configures up to 4 additional IPv4/IPv6 TCP destination ports steered to Core 0.
+    #[inline]
+    #[must_use]
+    pub const fn with_extra_tcp_ports(mut self, ports: [u16; 4]) -> Self {
+        self.extra_tcp_ports = ports;
         self
     }
 
@@ -533,11 +853,12 @@ impl RssSteerConfig {
     #[inline]
     #[must_use]
     pub fn should_steer(&self, frame: &[u8]) -> bool {
-        classify_steer_target_ipv4(
+        classify_steer_target(
             frame,
             self.steer_dhcp_client,
             self.client_ephemeral_range,
             self.extra_udp_ports,
+            self.extra_tcp_ports,
             self.partition_ephemeral_ports,
             1,
         )
@@ -580,52 +901,72 @@ fn unpack_ephemeral_range(packed: u32) -> Option<(u16, u16)> {
     }
 }
 
-/// Pure O(1) Ethernet/IPv4/L4 packet classifier returning the owning RSS core
-/// index (`Some(core_id)`) for DHCPv4, control-plane UDP, and client ephemeral
-/// replies, or `None` for local server-port traffic.
+/// Pure O(1) Ethernet/(IPv4|IPv6)/L4 packet classifier returning the owning RSS
+/// core index (`Some(core_id)`) for DHCPv4, ICMPv6 Router Advertisements,
+/// control-plane UDP/TCP ports, and client ephemeral replies, or `None` for
+/// regular local server-port traffic.
 #[inline]
-pub(crate) fn classify_steer_target_ipv4(
+pub(crate) fn classify_steer_target(
     frame: &[u8],
     steer_dhcp_client: bool,
     client_ephemeral_range: Option<(u16, u16)>,
     extra_udp_ports: [u16; 4],
+    extra_tcp_ports: [u16; 4],
     partition_ephemeral_ports: bool,
     num_cores: usize,
 ) -> Option<usize> {
-    if frame.len() < 14 + 20 + 4 {
+    if frame.len() < 14 {
         return None;
     }
-    // EtherType must be IPv4 (`0x0800`).
-    if frame[12] != 0x08 || frame[13] != 0x00 {
-        return None;
-    }
-    let ver_ihl = frame[14];
-    if (ver_ihl >> 4) != 4 {
-        return None;
-    }
-    let ihl = usize::from(ver_ihl & 0x0F) * 4;
-    if ihl < 20 || 14 + ihl + 4 > frame.len() {
-        return None;
-    }
-    // Non-initial IPv4 fragments do not carry an L4 destination port header.
-    let frag_off = u16::from_be_bytes([frame[20], frame[21]]) & 0x1FFF;
-    if frag_off != 0 {
-        return None;
-    }
-    let proto = frame[23];
+    let etype = u16::from_be_bytes([frame[12], frame[13]]);
+    let (proto, l4) = match etype {
+        0x0800 => {
+            if frame.len() < 14 + 20 + 4 {
+                return None;
+            }
+            let ver_ihl = frame[14];
+            if (ver_ihl >> 4) != 4 {
+                return None;
+            }
+            let ihl = usize::from(ver_ihl & 0x0F) * 4;
+            if ihl < 20 || 14 + ihl + 4 > frame.len() {
+                return None;
+            }
+            // Non-initial IPv4 fragments do not carry an L4 destination port header.
+            let frag_off = u16::from_be_bytes([frame[20], frame[21]]) & 0x1FFF;
+            if frag_off != 0 {
+                return None;
+            }
+            (frame[23], 14 + ihl)
+        }
+        0x86DD => {
+            if frame.len() < 14 + 40 + 4 || (frame[14] >> 4) != 6 {
+                return None;
+            }
+            let next_hdr = frame[20];
+            // Steer ICMPv6 Router Advertisements (Type 134) to Core 0 for SLAAC.
+            if next_hdr == 58 && frame[54] == 134 {
+                return Some(0);
+            }
+            (next_hdr, 14 + 40)
+        }
+        _ => return None,
+    };
+
     if proto != 6 && proto != 17 {
         return None;
     }
-    let l4 = 14 + ihl;
     let dst_port = u16::from_be_bytes([frame[l4 + 2], frame[l4 + 3]]);
 
     if proto == 17 {
-        if steer_dhcp_client && dst_port == 68 {
+        if etype == 0x0800 && steer_dhcp_client && dst_port == 68 {
             return Some(0);
         }
         if dst_port != 0 && extra_udp_ports.contains(&dst_port) {
             return Some(0);
         }
+    } else if proto == 6 && dst_port != 0 && extra_tcp_ports.contains(&dst_port) {
+        return Some(0);
     }
     if let Some(range) = client_ephemeral_range
         && dst_port >= range.0
@@ -642,7 +983,7 @@ pub(crate) fn classify_steer_target_ipv4(
 /// Lock-free shared RSS steering filter & telemetry shared across all active
 /// RSS cores (`0..Q`).
 ///
-/// Allows Core 0 to update steered UDP control-plane ports atomically after
+/// Allows Core 0 to update steered UDP/TCP control-plane ports atomically after
 /// loading runtime boot configuration (for example IMDSv2 `user_data`), while
 /// routing per-core partitioned outbound client ephemeral replies directly to
 /// their owning core (`0..Q`).
@@ -653,6 +994,7 @@ pub struct SharedRssSteer {
     partition_ephemeral_ports: AtomicBool,
     num_cores: AtomicUsize,
     extra_udp_packed: AtomicU64,
+    extra_tcp_packed: AtomicU64,
     steered_frames: AtomicU64,
     steered_drops: AtomicU64,
 }
@@ -675,6 +1017,7 @@ impl SharedRssSteer {
             partition_ephemeral_ports: AtomicBool::new(config.partition_ephemeral_ports),
             num_cores: AtomicUsize::new(num_cores.max(1)),
             extra_udp_packed: AtomicU64::new(pack_udp_ports(config.extra_udp_ports)),
+            extra_tcp_packed: AtomicU64::new(pack_udp_ports(config.extra_tcp_ports)),
             steered_frames: AtomicU64::new(0),
             steered_drops: AtomicU64::new(0),
         }
@@ -700,11 +1043,19 @@ impl SharedRssSteer {
         }
     }
 
-    /// Atomically updates the steered extra IPv4 UDP destination ports across
+    /// Atomically updates the steered extra IPv4/IPv6 UDP destination ports across
     /// all RSS cores.
     #[inline]
     pub fn set_extra_udp_ports(&self, ports: [u16; 4]) {
         self.extra_udp_packed
+            .store(pack_udp_ports(ports), Ordering::Release);
+    }
+
+    /// Atomically updates the steered extra IPv4/IPv6 TCP destination ports across
+    /// all RSS cores.
+    #[inline]
+    pub fn set_extra_tcp_ports(&self, ports: [u16; 4]) {
+        self.extra_tcp_packed
             .store(pack_udp_ports(ports), Ordering::Release);
     }
 
@@ -724,9 +1075,10 @@ impl SharedRssSteer {
         let dhcp = self.steer_dhcp_client.load(Ordering::Relaxed);
         let eph = unpack_ephemeral_range(self.ephemeral_packed.load(Ordering::Acquire));
         let udp = unpack_udp_ports(self.extra_udp_packed.load(Ordering::Acquire));
+        let tcp = unpack_udp_ports(self.extra_tcp_packed.load(Ordering::Acquire));
         let part = self.partition_ephemeral_ports.load(Ordering::Acquire);
         let cores = self.num_cores.load(Ordering::Acquire).max(1);
-        classify_steer_target_ipv4(frame, dhcp, eph, udp, part, cores)
+        classify_steer_target(frame, dhcp, eph, udp, tcp, part, cores)
     }
 
     /// Returns `true` if raw Ethernet `frame` matches any steering rule.
@@ -770,13 +1122,18 @@ pub struct NetStackConfig {
     pub irq_slot: u8,
     /// Optional static IPv4 fallback if DHCPv4 does not answer in time.
     pub fallback_ipv4: Option<StaticFallbackIpv4>,
+    /// Optional static global/ULA IPv6 address applied immediately at boot.
+    pub static_ipv6: Option<StaticIpv6Config>,
+    /// Enable ICMPv6 Router Solicitation / Router Advertisement SLAAC on Core 0
+    /// (defaults to `true`; skipped when `static_ipv6` is configured).
+    pub enable_ipv6_slaac: bool,
     /// Maximum sleep interval when running on a NIC without MSI-X interrupts.
     pub poll_fallback_interval: Duration,
     /// Adaptive NAPI busy-poll window after observed RX/TX activity before
     /// parking into MSI-X / `HLT`. Set to `Duration::ZERO` to park immediately.
     pub busy_poll_window: Duration,
     /// Optional multi-queue RSS steering configuration routing Core 0's
-    /// DHCPv4, outbound client replies, and control-plane UDP datagrams from
+    /// DHCPv4, outbound client replies, and control-plane UDP/TCP datagrams from
     /// secondary RSS queues back to Core 0.
     pub rss_steer: Option<RssSteerConfig>,
 }
@@ -787,6 +1144,8 @@ impl Default for NetStackConfig {
             random_seed: 0x5A5A_A5A5_1234_5678,
             irq_slot: 0,
             fallback_ipv4: Some(StaticFallbackIpv4::qemu_slirp()),
+            static_ipv6: None,
+            enable_ipv6_slaac: true,
             poll_fallback_interval: Duration::from_millis(2),
             busy_poll_window: DEFAULT_BUSY_POLL_WINDOW,
             rss_steer: None,
@@ -802,6 +1161,8 @@ impl NetStackConfig {
             random_seed,
             irq_slot,
             fallback_ipv4: Some(StaticFallbackIpv4::qemu_slirp()),
+            static_ipv6: None,
+            enable_ipv6_slaac: true,
             poll_fallback_interval: Duration::from_millis(2),
             busy_poll_window: DEFAULT_BUSY_POLL_WINDOW,
             rss_steer: None,
@@ -812,6 +1173,20 @@ impl NetStackConfig {
     #[inline]
     pub const fn with_fallback_ipv4(mut self, fallback: Option<StaticFallbackIpv4>) -> Self {
         self.fallback_ipv4 = fallback;
+        self
+    }
+
+    /// Configures a static global/ULA IPv6 address and optional default gateway.
+    #[inline]
+    pub const fn with_static_ipv6(mut self, static_ipv6: Option<StaticIpv6Config>) -> Self {
+        self.static_ipv6 = static_ipv6;
+        self
+    }
+
+    /// Enables or disables automatic ICMPv6 RS/RA SLAAC on Core 0.
+    #[inline]
+    pub const fn with_ipv6_slaac(mut self, enabled: bool) -> Self {
+        self.enable_ipv6_slaac = enabled;
         self
     }
 
@@ -995,7 +1370,7 @@ pub const DEFAULT_ARP_HOL_COOLDOWN_MS: u64 = 500;
 /// short cooldown (cleared immediately when any packet arrives from that peer).
 #[derive(Debug, Clone)]
 pub struct MetalUdpArpGuard {
-    cooldown_until_ms: BTreeMap<[u8; 4], u64>,
+    cooldown_until_ms: BTreeMap<IpAddress, u64>,
     cooldown_ms: u64,
 }
 
@@ -1021,35 +1396,54 @@ impl MetalUdpArpGuard {
         }
     }
 
-    /// Clears any active cooldown for `ipv4` (call whenever an inbound packet
+    /// Clears any active cooldown for IPv4 `ipv4` (call whenever an inbound packet
     /// proves that peer is reachable).
     #[inline]
     pub fn note_peer_alive(&mut self, ipv4: [u8; 4]) {
-        self.cooldown_until_ms.remove(&ipv4);
+        self.note_peer_ip_alive(IpAddress::Ipv4(Ipv4Address::from_octets(ipv4)));
     }
 
-    /// Returns `true` if sends to `ipv4` are currently suppressed until
+    /// Clears any active cooldown for IPv4 or IPv6 `ip`.
+    #[inline]
+    pub fn note_peer_ip_alive(&mut self, ip: IpAddress) {
+        self.cooldown_until_ms.remove(&ip);
+    }
+
+    /// Returns `true` if sends to IPv4 `ipv4` are currently suppressed until
     /// `now_ms` advances past the cooldown deadline.
     #[inline]
     #[must_use]
     pub fn is_cooled_down(&self, ipv4: [u8; 4], now_ms: u64) -> bool {
+        self.is_ip_cooled_down(IpAddress::Ipv4(Ipv4Address::from_octets(ipv4)), now_ms)
+    }
+
+    /// Returns `true` if sends to IPv4 or IPv6 `ip` are currently suppressed.
+    #[inline]
+    #[must_use]
+    pub fn is_ip_cooled_down(&self, ip: IpAddress, now_ms: u64) -> bool {
         self.cooldown_until_ms
-            .get(&ipv4)
+            .get(&ip)
             .is_some_and(|&until| now_ms < until)
     }
 
-    /// Marks `ipv4` unreachable for the configured cooldown window.
+    /// Marks IPv4 `ipv4` unreachable for the configured cooldown window.
     #[inline]
     pub fn mark_stalled(&mut self, ipv4: [u8; 4], now_ms: u64) {
+        self.mark_ip_stalled(IpAddress::Ipv4(Ipv4Address::from_octets(ipv4)), now_ms);
+    }
+
+    /// Marks IPv4 or IPv6 `ip` unreachable for the configured cooldown window.
+    #[inline]
+    pub fn mark_ip_stalled(&mut self, ip: IpAddress, now_ms: u64) {
         self.cooldown_until_ms
-            .insert(ipv4, now_ms.saturating_add(self.cooldown_ms));
+            .insert(ip, now_ms.saturating_add(self.cooldown_ms));
     }
 
     /// Transmits `payload` to `dest` on `sock`, isolating the socket's TX FIFO
-    /// against unresolved ARP stalls without dropping inbound RX packets.
+    /// against unresolved ARP/NDP stalls without dropping inbound RX packets.
     ///
     /// Returns `true` if the datagram left the socket's TX queue immediately,
-    /// or `false` if the destination was in cooldown, stalled on ARP, or
+    /// or `false` if the destination was in cooldown, stalled on ARP/NDP, or
     /// rejected by `try_send`.
     pub fn send_isolated(
         &mut self,
@@ -1060,9 +1454,8 @@ impl MetalUdpArpGuard {
         now_ms: u64,
         mut on_spilled_rx: impl FnMut(&[u8], IpEndpoint),
     ) -> bool {
-        let IpAddress::Ipv4(v4) = dest.addr;
-        let ip = v4.octets();
-        if self.is_cooled_down(ip, now_ms) {
+        let ip = dest.addr;
+        if self.is_ip_cooled_down(ip, now_ms) {
             return false;
         }
         if sock.try_send(stack.sockets_mut(), dest, payload).is_err() {
@@ -1086,7 +1479,7 @@ impl MetalUdpArpGuard {
             let raw = stack.sockets_mut().get_mut::<udp::Socket<'_>>(handle);
             raw.close();
             let _ = raw.bind(port);
-            self.mark_stalled(ip, now_ms);
+            self.mark_ip_stalled(ip, now_ms);
             false
         } else {
             self.cooldown_until_ms.remove(&ip);
@@ -1112,14 +1505,16 @@ impl Drop for DisarmOnDrop<'_> {
 /// ARP frames land only on Queue 0.
 struct ArpSnoopDevice<'a> {
     nic: &'a mut MetalNetSmoltcp,
-    shared: &'a SharedIpConfig,
+    shared: Option<&'a SharedIpConfig>,
     subnet: Option<Ipv4Cidr>,
+    ra_out: Option<&'a Cell<Option<SlaacRouterAdvert>>>,
 }
 
 struct ArpSnoopRxToken<'a> {
     inner: crate::net_smoltcp::MetalRxToken<'a>,
-    shared: &'a SharedIpConfig,
+    shared: Option<&'a SharedIpConfig>,
     subnet: Option<Ipv4Cidr>,
+    ra_out: Option<&'a Cell<Option<SlaacRouterAdvert>>>,
 }
 
 #[inline]
@@ -1128,11 +1523,27 @@ const fn is_unicast_ipv4(ip: Ipv4Address) -> bool {
 }
 
 #[inline]
-fn snoop_ethernet_arp(frame: &[u8], shared: &SharedIpConfig, subnet: Option<Ipv4Cidr>) {
+fn snoop_ethernet_frame(
+    frame: &[u8],
+    shared: Option<&SharedIpConfig>,
+    subnet: Option<Ipv4Cidr>,
+    ra_out: Option<&Cell<Option<SlaacRouterAdvert>>>,
+) {
     if frame.len() < 34 {
         return;
     }
     let etype = u16::from_be_bytes([frame[12], frame[13]]);
+    if etype == 0x86DD {
+        if let Some(cell) = ra_out
+            && let Some(ra) = parse_icmpv6_router_advert(frame)
+        {
+            cell.set(Some(ra));
+        }
+        return;
+    }
+    let Some(shared) = shared else {
+        return;
+    };
     if etype == 0x0806 && frame.len() >= 42 {
         // Ethernet/IPv4 ARP (`htype=1, ptype=0x0800, hlen=6, plen=4`).
         if frame[14..20] == [0x00, 0x01, 0x08, 0x00, 0x06, 0x04] {
@@ -1162,8 +1573,9 @@ impl phy::RxToken for ArpSnoopRxToken<'_> {
     {
         let shared = self.shared;
         let subnet = self.subnet;
+        let ra_out = self.ra_out;
         self.inner.consume(|frame| {
-            snoop_ethernet_arp(frame, shared, subnet);
+            snoop_ethernet_frame(frame, shared, subnet, ra_out);
             f(frame)
         })
     }
@@ -1189,6 +1601,7 @@ impl Device for ArpSnoopDevice<'_> {
                 inner: rx,
                 shared: self.shared,
                 subnet: self.subnet,
+                ra_out: self.ra_out,
             },
             tx,
         ))
@@ -1293,6 +1706,7 @@ struct RssSteerDevice<'a> {
     steer: &'a SharedRssSteer,
     steer_txs: &'a [MetalSender<Vec<u8>>],
     steered_in_pass: &'a mut usize,
+    ra_out: Option<&'a Cell<Option<SlaacRouterAdvert>>>,
 }
 
 impl Device for RssSteerDevice<'_> {
@@ -1315,7 +1729,7 @@ impl Device for RssSteerDevice<'_> {
             && target_core != self.local_core
             && let Some(target_tx) = self.steer_txs.get(target_core)
         {
-            snoop_ethernet_arp(frame, self.shared, self.subnet);
+            snoop_ethernet_frame(frame, Some(self.shared), self.subnet, None);
             match target_tx.try_send(frame.to_vec()) {
                 Ok(()) => self.steer.record_steered(),
                 Err(_) => self.steer.record_drop(),
@@ -1327,8 +1741,9 @@ impl Device for RssSteerDevice<'_> {
         Some((
             ArpSnoopRxToken {
                 inner: rx,
-                shared: self.shared,
+                shared: Some(self.shared),
                 subnet: self.subnet,
+                ra_out: self.ra_out,
             },
             tx,
         ))
@@ -1351,12 +1766,14 @@ struct SteeredIngressDevice<'a> {
     frame: Option<Vec<u8>>,
     shared: Option<&'a SharedIpConfig>,
     subnet: Option<Ipv4Cidr>,
+    ra_out: Option<&'a Cell<Option<SlaacRouterAdvert>>>,
 }
 
 struct SteeredRxToken<'a> {
     frame: Vec<u8>,
     shared: Option<&'a SharedIpConfig>,
     subnet: Option<Ipv4Cidr>,
+    ra_out: Option<&'a Cell<Option<SlaacRouterAdvert>>>,
 }
 
 impl phy::RxToken for SteeredRxToken<'_> {
@@ -1364,9 +1781,7 @@ impl phy::RxToken for SteeredRxToken<'_> {
     where
         F: FnOnce(&[u8]) -> R,
     {
-        if let Some(shared) = self.shared {
-            snoop_ethernet_arp(&self.frame, shared, self.subnet);
-        }
+        snoop_ethernet_frame(&self.frame, self.shared, self.subnet, self.ra_out);
         f(&self.frame)
     }
 }
@@ -1393,6 +1808,7 @@ impl Device for SteeredIngressDevice<'_> {
                 frame,
                 shared: self.shared,
                 subnet: self.subnet,
+                ra_out: self.ra_out,
             },
             tx,
         ))
@@ -1461,13 +1877,22 @@ pub struct MetalNetStack<'a> {
     steered_staged: Option<Vec<u8>>,
     steer_txs: Option<Arc<[MetalSender<Vec<u8>>]>>,
     observed_ip_version: u64,
+    observed_ipv6_version: u64,
     observed_arp_version: u64,
     irq_slot: u8,
     fallback_ipv4: Option<StaticFallbackIpv4>,
+    static_ipv6: Option<StaticIpv6Config>,
+    enable_ipv6_slaac: bool,
+    rs_sent_count: u8,
+    last_rs_ms: u64,
+    pending_slaac_ra: Cell<Option<SlaacRouterAdvert>>,
     poll_fallback_interval: Duration,
     busy_poll_window_ns: u64,
     last_activity_ns: u64,
     leased_ip: Option<Ipv4Cidr>,
+    link_local_ipv6: Ipv6Address,
+    leased_ipv6: Option<Ipv6Cidr>,
+    ipv6_gateway: Option<Ipv6Address>,
     dns_server: Option<Ipv4Address>,
     using_fallback: bool,
 }
@@ -1480,20 +1905,23 @@ impl fmt::Debug for MetalNetStack<'_> {
             .field("msix_enabled", &self.nic.msix_enabled())
             .field("irq_slot", &self.irq_slot)
             .field("leased_ip", &self.leased_ip)
+            .field("link_local_ipv6", &self.link_local_ipv6)
+            .field("leased_ipv6", &self.leased_ipv6)
             .field("using_fallback", &self.using_fallback)
             .finish_non_exhaustive()
     }
 }
 
 impl<'a> MetalNetStack<'a> {
-    /// Wraps `nic` in a primary `smoltcp` Ethernet/IPv4 interface with an active
-    /// DHCPv4 client socket and MSI-X reactor wake integration.
+    /// Wraps `nic` in a primary `smoltcp` Ethernet/IPv4+IPv6 interface with an active
+    /// DHCPv4 client socket, automatic EUI-64 link-local IPv6, optional SLAAC/static
+    /// IPv6, and MSI-X reactor wake integration.
     pub fn new(nic: impl Into<MetalNetSmoltcp>, config: NetStackConfig) -> Self {
         Self::new_primary_with_shared_ip(nic, config, None)
     }
 
-    /// Wraps `nic` in a primary `smoltcp` Ethernet/IPv4 interface that publishes
-    /// its DHCPv4/fallback lease into `shared_ip` for secondary RSS worker cores.
+    /// Wraps `nic` in a primary `smoltcp` Ethernet/IPv4+IPv6 interface that publishes
+    /// its DHCPv4/fallback/IPv6 lease into `shared_ip` for secondary RSS worker cores.
     pub fn new_primary_with_shared_ip(
         nic: impl Into<MetalNetSmoltcp>,
         config: NetStackConfig,
@@ -1501,16 +1929,20 @@ impl<'a> MetalNetStack<'a> {
     ) -> Self {
         let mut nic = nic.into();
         let mac = nic.mac_address();
+        let link_local_ipv6 = eui64_link_local(mac);
         let mut iface_cfg = IfaceConfig::new(EthernetAddress(mac).into());
         iface_cfg.random_seed = config.random_seed;
-        let iface = Interface::new(iface_cfg, &mut nic, SmolInstant::from_micros(0));
+        let mut iface = Interface::new(iface_cfg, &mut nic, SmolInstant::from_micros(0));
+        iface.update_ip_addrs(|addrs| {
+            let _ = addrs.push(IpCidr::Ipv6(Ipv6Cidr::new(link_local_ipv6, 64)));
+        });
         let mut sockets = SocketSet::new(vec![]);
         let dhcp_handle = Some(sockets.add(dhcpv4::Socket::new()));
         let default_eph = config
             .rss_steer
             .and_then(|r| r.client_ephemeral_range)
             .unwrap_or(DEFAULT_EPHEMERAL_PORT_RANGE);
-        Self {
+        let mut stack = Self {
             nic,
             iface,
             sockets,
@@ -1523,17 +1955,33 @@ impl<'a> MetalNetStack<'a> {
             steered_staged: None,
             steer_txs: None,
             observed_ip_version: 0,
+            observed_ipv6_version: 0,
             observed_arp_version: 0,
             irq_slot: config.irq_slot,
             fallback_ipv4: config.fallback_ipv4,
+            static_ipv6: config.static_ipv6,
+            enable_ipv6_slaac: config.enable_ipv6_slaac,
+            rs_sent_count: 0,
+            last_rs_ms: 0,
+            pending_slaac_ra: Cell::new(None),
             poll_fallback_interval: config.poll_fallback_interval,
             busy_poll_window_ns: u64::try_from(config.busy_poll_window.as_nanos())
                 .unwrap_or(u64::MAX),
             last_activity_ns: 0,
             leased_ip: None,
+            link_local_ipv6,
+            leased_ipv6: None,
+            ipv6_gateway: None,
             dns_server: None,
             using_fallback: false,
+        };
+        if let Some(v6) = config.static_ipv6 {
+            stack.apply_ipv6(v6.cidr, v6.gateway);
+            if let Some(ref shared) = stack.shared_ip {
+                shared.publish_ipv6(v6.cidr, v6.gateway);
+            }
         }
+        stack
     }
 
     fn attach_steer_mesh(
@@ -1562,9 +2010,13 @@ impl<'a> MetalNetStack<'a> {
     ) -> Self {
         let mut nic = nic.into();
         let mac = nic.mac_address();
+        let link_local_ipv6 = eui64_link_local(mac);
         let mut iface_cfg = IfaceConfig::new(EthernetAddress(mac).into());
         iface_cfg.random_seed = random_seed;
-        let iface = Interface::new(iface_cfg, &mut nic, SmolInstant::from_micros(0));
+        let mut iface = Interface::new(iface_cfg, &mut nic, SmolInstant::from_micros(0));
+        iface.update_ip_addrs(|addrs| {
+            let _ = addrs.push(IpCidr::Ipv6(Ipv6Cidr::new(link_local_ipv6, 64)));
+        });
         let sockets = SocketSet::new(vec![]);
         let mut stack = Self {
             nic,
@@ -1579,14 +2031,23 @@ impl<'a> MetalNetStack<'a> {
             steered_staged: None,
             steer_txs: None,
             observed_ip_version: 0,
+            observed_ipv6_version: 0,
             observed_arp_version: 0,
             irq_slot,
             fallback_ipv4: None,
+            static_ipv6: None,
+            enable_ipv6_slaac: false,
+            rs_sent_count: 0,
+            last_rs_ms: 0,
+            pending_slaac_ra: Cell::new(None),
             poll_fallback_interval,
             busy_poll_window_ns: u64::try_from(DEFAULT_BUSY_POLL_WINDOW.as_nanos())
                 .unwrap_or(u64::MAX),
             last_activity_ns: 0,
             leased_ip: None,
+            link_local_ipv6,
+            leased_ipv6: None,
+            ipv6_gateway: None,
             dns_server: None,
             using_fallback: false,
         };
@@ -1746,15 +2207,59 @@ impl<'a> MetalNetStack<'a> {
         self.leased_ip
     }
 
+    /// Interface's RFC 4291 modified EUI-64 IPv6 link-local address (`fe80::/64`).
+    #[inline]
+    pub const fn link_local_ipv6(&self) -> Ipv6Address {
+        self.link_local_ipv6
+    }
+
+    /// Currently active global/ULA IPv6 address (either SLAAC or static config).
+    #[inline]
+    pub const fn leased_ipv6(&self) -> Option<Ipv6Cidr> {
+        self.leased_ipv6
+    }
+
+    /// Currently active default IPv6 gateway (learned via Router Advertisement or static config).
+    #[inline]
+    pub const fn ipv6_gateway(&self) -> Option<Ipv6Address> {
+        self.ipv6_gateway
+    }
+
     /// Returns `true` if the active IPv4 address came from the static fallback.
     #[inline]
     pub const fn is_fallback_ip(&self) -> bool {
         self.using_fallback
     }
 
+    /// Configures a global/ULA IPv6 CIDR and optional default IPv6 gateway
+    /// without disturbing the active IPv4 lease or EUI-64 link-local address.
+    pub fn configure_ipv6(&mut self, cidr: Ipv6Cidr, router: Option<Ipv6Address>) {
+        self.apply_ipv6(cidr, router);
+        if let Some(ref shared) = self.shared_ip {
+            shared.publish_ipv6(cidr, router);
+        }
+    }
+
+    /// Transmits an RFC 4861 ICMPv6 Router Solicitation (`ff02::2`) directly on
+    /// this interface to trigger immediate SLAAC Router Advertisements.
+    pub fn send_router_solicitation(&mut self) -> bool {
+        let frame = build_icmpv6_router_solicit(self.nic.mac_address());
+        let ts = SmolInstant::from_micros((now().as_nanos() / 1_000) as i64);
+        if let Some(tx) = self.nic.transmit(ts) {
+            use smoltcp::phy::TxToken as _;
+            tx.consume(frame.len(), |buf| {
+                buf.copy_from_slice(&frame);
+            });
+            true
+        } else {
+            false
+        }
+    }
+
     fn apply_ipv4(&mut self, cidr: Ipv4Cidr, router: Option<Ipv4Address>) {
         self.iface.update_ip_addrs(|addrs| {
-            addrs.clear();
+            // Preserve IPv6 link-local and SLAAC/static CIDRs across DHCPv4 renewals.
+            addrs.retain(|c| !matches!(c, IpCidr::Ipv4(_)));
             let _ = addrs.push(IpCidr::Ipv4(cidr));
         });
         if let Some(gw) = router {
@@ -1765,6 +2270,40 @@ impl<'a> MetalNetStack<'a> {
         self.leased_ip = Some(cidr);
         // Re-sync shared ARP entries once the IPv4 address is active on this interface.
         self.observed_arp_version = 0;
+    }
+
+    fn apply_ipv6(&mut self, cidr: Ipv6Cidr, router: Option<Ipv6Address>) {
+        let link_local = self.link_local_ipv6;
+        self.iface.update_ip_addrs(|addrs| {
+            // Preserve IPv4 CIDR and EUI-64 link-local `fe80::/64`; replace any prior global IPv6.
+            addrs.retain(|c| match c {
+                IpCidr::Ipv4(_) => true,
+                IpCidr::Ipv6(v6) => v6.address() == link_local,
+            });
+            if cidr.address() != link_local {
+                let _ = addrs.push(IpCidr::Ipv6(cidr));
+            }
+        });
+        if let Some(gw) = router {
+            let _ = self.iface.routes_mut().add_default_ipv6_route(gw);
+        } else {
+            self.iface.routes_mut().remove_default_ipv6_route();
+        }
+        self.leased_ipv6 = Some(cidr);
+        self.ipv6_gateway = router;
+    }
+
+    fn clear_ipv6(&mut self) {
+        let link_local = self.link_local_ipv6;
+        self.iface.update_ip_addrs(|addrs| {
+            addrs.retain(|c| match c {
+                IpCidr::Ipv4(_) => true,
+                IpCidr::Ipv6(v6) => v6.address() == link_local,
+            });
+        });
+        self.iface.routes_mut().remove_default_ipv6_route();
+        self.leased_ipv6 = None;
+        self.ipv6_gateway = None;
     }
 
     fn sync_shared_arp(&mut self, ts: SmolInstant) {
@@ -1794,22 +2333,40 @@ impl<'a> MetalNetStack<'a> {
     }
 
     fn clear_ipv4(&mut self) {
-        self.iface.update_ip_addrs(|addrs| addrs.clear());
+        self.iface
+            .update_ip_addrs(|addrs| addrs.retain(|c| !matches!(c, IpCidr::Ipv4(_))));
         self.iface.routes_mut().remove_default_ipv4_route();
         self.leased_ip = None;
         self.dns_server = None;
     }
 
     fn sync_secondary_ip(&mut self) -> Option<IpChange> {
-        let shared = self.shared_ip.as_ref()?;
-        let dns = shared.dns_server();
-        let ver = shared.version();
-        if ver == self.observed_ip_version {
+        let (v6_update, v4_update, dns) = {
+            let shared = self.shared_ip.as_ref()?;
+            let v6_update = if shared.ipv6_version() != self.observed_ipv6_version {
+                Some(shared.ipv6_snapshot())
+            } else {
+                None
+            };
+            let ver = shared.version();
+            let v4_update = if ver != self.observed_ip_version {
+                Some(shared.snapshot())
+            } else {
+                None
+            };
+            (v6_update, v4_update, shared.dns_server())
+        };
+        if let Some((v6_ver, maybe_v6)) = v6_update {
+            self.observed_ipv6_version = v6_ver;
+            match maybe_v6 {
+                Some((cidr, router)) => self.apply_ipv6(cidr, router),
+                None => self.clear_ipv6(),
+            }
+        }
+        let Some((snap_ver, maybe_ip)) = v4_update else {
             self.dns_server = dns;
             return None;
-        }
-        let (snap_ver, maybe_ip) = shared.snapshot();
-        let dns = shared.dns_server();
+        };
         self.observed_ip_version = snap_ver;
         match maybe_ip {
             Some((cidr, router)) => {
@@ -1894,6 +2451,33 @@ impl<'a> MetalNetStack<'a> {
                     router: fb.gateway,
                 });
             }
+
+            // Advance IPv6 SLAAC on Core 0 when enabled and no static IPv6 was configured.
+            if self.enable_ipv6_slaac && self.static_ipv6.is_none() {
+                if let Some(ra) = self.pending_slaac_ra.take() {
+                    let gw = (ra.router_lifetime_secs > 0).then_some(ra.router);
+                    if let Some(prefix_cidr) = ra.prefix {
+                        let slaac_ip =
+                            eui64_slaac_address(prefix_cidr.address(), self.nic.mac_address());
+                        let new_cidr = Ipv6Cidr::new(slaac_ip, prefix_cidr.prefix_len());
+                        if self.leased_ipv6 != Some(new_cidr) || self.ipv6_gateway != gw {
+                            self.configure_ipv6(new_cidr, gw);
+                        }
+                    } else if let Some(existing_cidr) = self.leased_ipv6
+                        && self.ipv6_gateway != gw
+                    {
+                        self.configure_ipv6(existing_cidr, gw);
+                    }
+                } else if self.leased_ipv6.is_none()
+                    && self.rs_sent_count < 3
+                    && (self.rs_sent_count == 0
+                        || uptime_ms.saturating_sub(self.last_rs_ms) >= 1_000)
+                    && self.send_router_solicitation()
+                {
+                    self.rs_sent_count += 1;
+                    self.last_rs_ms = uptime_ms;
+                }
+            }
         }
 
         ip_change
@@ -1917,11 +2501,14 @@ impl<'a> MetalNetStack<'a> {
             let Some(frame) = next_frame else {
                 break;
             };
+            let ra_out = (self.dhcp_handle.is_some() && self.enable_ipv6_slaac)
+                .then_some(&self.pending_slaac_ra);
             let mut dev = SteeredIngressDevice {
                 nic: &mut self.nic,
                 frame: Some(frame),
                 shared: self.shared_ip.as_deref(),
                 subnet,
+                ra_out,
             };
             let res = self
                 .iface
@@ -1941,6 +2528,8 @@ impl<'a> MetalNetStack<'a> {
 
     fn drain_nic_ingress_inner(&mut self, ts: SmolInstant) -> bool {
         let subnet = self.leased_ip;
+        let ra_out = (self.dhcp_handle.is_some() && self.enable_ipv6_slaac)
+            .then_some(&self.pending_slaac_ra);
         let mut socket_changed = false;
         if let (Some(shared), Some(steer), Some(steer_txs)) = (
             self.shared_ip.as_deref(),
@@ -1958,6 +2547,7 @@ impl<'a> MetalNetStack<'a> {
                     steer,
                     steer_txs,
                     steered_in_pass: &mut steered_in_pass,
+                    ra_out,
                 };
                 match self
                     .iface
@@ -1972,11 +2562,12 @@ impl<'a> MetalNetStack<'a> {
                     PollIngressSingleResult::SocketStateChanged => socket_changed = true,
                 }
             }
-        } else if let Some(shared) = self.shared_ip.as_deref() {
+        } else if self.shared_ip.is_some() || ra_out.is_some() {
             let mut snoop = ArpSnoopDevice {
                 nic: &mut self.nic,
-                shared,
+                shared: self.shared_ip.as_deref(),
                 subnet,
+                ra_out,
             };
             for _ in 0..MAX_INGRESS_BURST {
                 match self

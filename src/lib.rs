@@ -73,14 +73,16 @@ pub use crate::net_stack::{
     DEFAULT_EPHEMERAL_PORT_RANGE, DEFAULT_UDP_DATAGRAM_BYTES, IpChange, MetalNetPool,
     MetalNetStack, MetalNetWorkerSpec, MetalUdpArpGuard, MetalUdpSocket, NetPollOutcome,
     NetStackConfig, RSS_STEER_QUEUE_CAP, RssSteerConfig, SharedIpConfig, SharedRssSteer,
-    StaticFallbackIpv4, configure_low_latency_tcp,
+    SlaacRouterAdvert, StaticFallbackIpv4, StaticIpv6Config, build_icmpv6_router_solicit,
+    configure_low_latency_tcp, eui64_link_local, eui64_slaac_address, parse_icmpv6_router_advert,
 };
 #[cfg(feature = "quic")]
 pub use crate::quic_net::{MetalQuicBindError, MetalQuicCryptoProvider, MetalQuicEndpoint};
 #[cfg(feature = "tcp-client")]
 pub use crate::tcp_client::{
     AWS_VPC_DNS_SERVER, DEFAULT_TCP_CLIENT_RX_BYTES, DEFAULT_TCP_CLIENT_TX_BYTES,
-    MetalClientStream, MetalDnsResolver, MetalNetError, MetalTcpStream, parse_ipv4_address,
+    MetalClientStream, MetalDnsResolver, MetalNetError, MetalTcpStream, decode_dns_aaaa_answer,
+    encode_dns_aaaa_query_bytes, parse_ip_address, parse_ipv4_address, parse_ipv6_address,
 };
 #[cfg(all(feature = "tcp-client", feature = "tls-client"))]
 pub use crate::tcp_client::MetalTlsClientStream;

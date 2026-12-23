@@ -17,7 +17,7 @@ use quic_core::{
 use smoltcp::{
     iface::SocketSet,
     socket::udp::BindError as UdpBindError,
-    wire::{IpAddress, IpEndpoint, Ipv4Address},
+    wire::{IpAddress, IpEndpoint, Ipv4Address, Ipv6Address},
 };
 
 use crate::{
@@ -399,8 +399,10 @@ impl MetalQuicEndpoint {
                 continue;
             }
             count += 1;
-            let IpAddress::Ipv4(v4) = remote.addr;
-            let peer = PeerAddr::v4(v4.octets(), remote.port);
+            let peer = match remote.addr {
+                IpAddress::Ipv4(v4) => PeerAddr::v4(v4.octets(), remote.port),
+                IpAddress::Ipv6(v6) => PeerAddr::v6(v6.octets(), remote.port),
+            };
             if let Ok(Some(cid)) =
                 self.endpoint
                     .recv_datagram(now_us, peer, &mut self.rx_buf[..len])
@@ -420,10 +422,14 @@ impl MetalQuicEndpoint {
         self.endpoint.handle_timeout(now_us);
         let mut sent = 0usize;
         while let Some((_cid, peer, n)) = self.endpoint.poll_transmit(now_us, &mut self.tx_buf) {
-            let Some(v4) = peer.as_v4() else {
+            let ip = if peer.is_v6 {
+                IpAddress::Ipv6(Ipv6Address::from_octets(peer.ip))
+            } else if let Some(v4) = peer.as_v4() {
+                IpAddress::Ipv4(Ipv4Address::from_octets(v4))
+            } else {
                 continue;
             };
-            let dest = IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::from_octets(v4)), peer.port);
+            let dest = IpEndpoint::new(ip, peer.port);
             if self.udp.try_send(sockets, dest, &self.tx_buf[..n]).is_err() {
                 break;
             }

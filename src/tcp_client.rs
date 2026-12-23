@@ -38,7 +38,7 @@ use rustls_pki_types::ServerName;
 use smoltcp::{
     iface::SocketHandle,
     socket::tcp::{self, State as TcpState},
-    wire::{IpAddress, IpEndpoint, Ipv4Address},
+    wire::{IpAddress, IpEndpoint, Ipv4Address, Ipv6Address},
 };
 
 use crate::net_stack::{MetalNetStack, MetalUdpSocket, configure_low_latency_tcp};
@@ -114,7 +114,40 @@ pub fn parse_ipv4_address(host: &str) -> Option<Ipv4Address> {
     Some(Ipv4Address::from_octets(octets))
 }
 
+/// Parses an RFC 4291 IPv6 literal (with optional surrounding `[` `]` brackets).
+#[must_use]
+pub fn parse_ipv6_address(host: &str) -> Option<Ipv6Address> {
+    let trimmed = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    let parsed: core::net::Ipv6Addr = trimmed.parse().ok()?;
+    Some(Ipv6Address::from_octets(parsed.octets()))
+}
+
+/// Parses either a strict dotted-quad IPv4 literal or an IPv6 literal.
+#[must_use]
+pub fn parse_ip_address(host: &str) -> Option<IpAddress> {
+    if let Some(v4) = parse_ipv4_address(host) {
+        return Some(IpAddress::Ipv4(v4));
+    }
+    parse_ipv6_address(host).map(IpAddress::Ipv6)
+}
+
 pub(crate) fn encode_dns_query_bytes(host: &str, tx_id: u16) -> Result<Vec<u8>, MetalNetError> {
+    encode_dns_query_bytes_qtype(host, tx_id, 1)
+}
+
+/// Encodes an RFC 3596 DNS `AAAA` (`QTYPE = 28`) query packet.
+pub fn encode_dns_aaaa_query_bytes(host: &str, tx_id: u16) -> Result<Vec<u8>, MetalNetError> {
+    encode_dns_query_bytes_qtype(host, tx_id, 28)
+}
+
+fn encode_dns_query_bytes_qtype(
+    host: &str,
+    tx_id: u16,
+    qtype: u16,
+) -> Result<Vec<u8>, MetalNetError> {
     let trimmed = host.trim_end_matches('.');
     if trimmed.is_empty() || trimmed.len() > 253 {
         return Err(MetalNetError::DnsFailed(format!(
@@ -143,7 +176,7 @@ pub(crate) fn encode_dns_query_bytes(host: &str, tx_id: u16) -> Result<Vec<u8>, 
         pkt.extend_from_slice(label.as_bytes());
     }
     pkt.push(0);
-    pkt.extend_from_slice(&1u16.to_be_bytes());
+    pkt.extend_from_slice(&qtype.to_be_bytes());
     pkt.extend_from_slice(&1u16.to_be_bytes());
     Ok(pkt)
 }
@@ -262,8 +295,77 @@ pub(crate) fn decode_dns_a_answer(
     )))
 }
 
+/// Decodes the first RFC 3596 IPv6 `AAAA` (`RTYPE = 28`) answer record and its
+/// TTL from a raw UDP DNS response packet.
+pub fn decode_dns_aaaa_answer(
+    pkt: &[u8],
+    expected_tx_id: u16,
+) -> Result<(Ipv6Address, u32), MetalNetError> {
+    if pkt.len() < 12 {
+        return Err(MetalNetError::DnsFailed(String::from(
+            "DNS response shorter than 12-byte header",
+        )));
+    }
+    let tx_id = u16::from_be_bytes([pkt[0], pkt[1]]);
+    if tx_id != expected_tx_id {
+        return Err(MetalNetError::DnsFailed(String::from(
+            "DNS response transaction ID mismatch",
+        )));
+    }
+    let flags = u16::from_be_bytes([pkt[2], pkt[3]]);
+    if (flags & 0x8000) == 0 || (flags & 0x0200) != 0 || (flags & 0x000F) != 0 {
+        return Err(MetalNetError::DnsFailed(format!(
+            "DNS response rejected (flags={flags:#06x})"
+        )));
+    }
+    let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
+    let ancount = u16::from_be_bytes([pkt[6], pkt[7]]) as usize;
+    let mut off = 12usize;
+    for _ in 0..qdcount {
+        off = skip_dns_name(pkt, off)?;
+        if off + 4 > pkt.len() {
+            return Err(MetalNetError::DnsFailed(String::from(
+                "truncated DNS question",
+            )));
+        }
+        off += 4;
+    }
+    for _ in 0..ancount {
+        off = skip_dns_name(pkt, off)?;
+        if off + 10 > pkt.len() {
+            return Err(MetalNetError::DnsFailed(String::from(
+                "truncated DNS answer header",
+            )));
+        }
+        let rtype = u16::from_be_bytes([pkt[off], pkt[off + 1]]);
+        let rclass = u16::from_be_bytes([pkt[off + 2], pkt[off + 3]]);
+        let ttl = u32::from_be_bytes([pkt[off + 4], pkt[off + 5], pkt[off + 6], pkt[off + 7]]);
+        let rdlen = u16::from_be_bytes([pkt[off + 8], pkt[off + 9]]) as usize;
+        off += 10;
+        if off + rdlen > pkt.len() {
+            return Err(MetalNetError::DnsFailed(String::from(
+                "truncated DNS answer rdata",
+            )));
+        }
+        if rtype == 28 && rclass == 1 && rdlen == 16 {
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&pkt[off..off + 16]);
+            return Ok((Ipv6Address::from_octets(octets), ttl));
+        }
+        off += rdlen;
+    }
+    Err(MetalNetError::DnsFailed(String::from(
+        "DNS response contained no IPv6 AAAA record",
+    )))
+}
+
 struct DnsCacheEntry {
     ip: Ipv4Address,
+    expires_at_ns: u64,
+}
+
+struct DnsCacheEntryV6 {
+    ip: Ipv6Address,
     expires_at_ns: u64,
 }
 
@@ -273,6 +375,7 @@ struct ResolverState {
     next_ephemeral_port: u16,
     next_tx_id: u16,
     dns_cache: BTreeMap<String, DnsCacheEntry>,
+    dns_cache_v6: BTreeMap<String, DnsCacheEntryV6>,
 }
 
 struct UdpRemoveGuard {
@@ -351,6 +454,7 @@ impl MetalDnsResolver {
                 next_ephemeral_port: start_port,
                 next_tx_id: seed_u16 ^ 0x5A3C,
                 dns_cache: BTreeMap::new(),
+                dns_cache_v6: BTreeMap::new(),
             })),
         }
     }
@@ -394,6 +498,19 @@ impl MetalDnsResolver {
         }
         st.dns_cache
             .insert(host.to_ascii_lowercase(), DnsCacheEntry { ip, expires_at_ns });
+    }
+
+    /// Inserts a static hostname-to-IPv6 mapping into the TTL cache.
+    pub fn insert_override_v6(&self, host: &str, ip: Ipv6Address, ttl: Duration) {
+        let expires_at_ns = now()
+            .as_nanos()
+            .saturating_add(u64::try_from(ttl.as_nanos()).unwrap_or(u64::MAX));
+        let mut st = self.state.borrow_mut();
+        if st.dns_cache_v6.len() >= MAX_DNS_CACHE_ENTRIES {
+            st.dns_cache_v6.clear();
+        }
+        st.dns_cache_v6
+            .insert(host.to_ascii_lowercase(), DnsCacheEntryV6 { ip, expires_at_ns });
     }
 
     /// Waits until the shared [`MetalNetStack`] has an active IPv4 lease.
@@ -525,6 +642,138 @@ impl MetalDnsResolver {
             sleep(Duration::from_nanos(rem_ns).min(Duration::from_millis(2))).await;
         }
     }
+
+    /// Resolves `host` to an IPv6 address via literal parsing, TTL cache, or
+    /// RFC 3596 UDP `AAAA` query within `timeout`.
+    pub async fn resolve_ipv6(
+        &self,
+        host: &str,
+        timeout: Duration,
+    ) -> Result<Ipv6Address, MetalNetError> {
+        let lower = host.to_ascii_lowercase();
+        if let Some(ip) = parse_ipv6_address(&lower) {
+            return Ok(ip);
+        }
+        let cur_ns = now().as_nanos();
+        if let Some(entry) = self.state.borrow().dns_cache_v6.get(&lower)
+            && cur_ns < entry.expires_at_ns
+        {
+            return Ok(entry.ip);
+        }
+
+        let deadline_ns =
+            cur_ns.saturating_add(u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX));
+        self.wait_for_ipv4_deadline(deadline_ns).await?;
+
+        let dns_server = self
+            .dns_server
+            .or_else(|| self.stack.borrow().dns_server())
+            .unwrap_or(AWS_VPC_DNS_SERVER);
+
+        let tx_id = {
+            let mut st = self.state.borrow_mut();
+            st.next_tx_id = st.next_tx_id.wrapping_add(1).max(1);
+            st.next_tx_id
+        };
+        let query = encode_dns_aaaa_query_bytes(&lower, tx_id)?;
+        let local_port = self.alloc_ephemeral_port();
+        let mut udp_sock = {
+            let mut st = self.stack.borrow_mut();
+            MetalUdpSocket::bind(st.sockets_mut(), local_port, 4, 2).map_err(|err| {
+                MetalNetError::DnsFailed(format!("failed to bind ephemeral UDP socket: {err:?}"))
+            })?
+        };
+        let _guard = UdpRemoveGuard {
+            stack: Rc::clone(&self.stack),
+            handle: udp_sock.handle(),
+        };
+
+        let dest = IpEndpoint::new(IpAddress::Ipv4(dns_server), DNS_PORT);
+        let mut next_send_ns = 0u64;
+        let retry_ns = u64::try_from(DNS_RETRY_INTERVAL.as_nanos()).unwrap_or(250_000_000);
+
+        loop {
+            let cur = now().as_nanos();
+            if cur >= deadline_ns {
+                return Err(MetalNetError::Timeout);
+            }
+            let answer = {
+                let mut st = self.stack.borrow_mut();
+                if cur >= next_send_ns {
+                    let _ = udp_sock.try_send(st.sockets_mut(), dest, &query);
+                    next_send_ns = cur.saturating_add(retry_ns);
+                }
+                st.poll();
+                let mut found: Option<Result<(Ipv6Address, u32), MetalNetError>> = None;
+                while let Some(res) =
+                    udp_sock.try_recv_in_place(st.sockets_mut(), |payload, remote| {
+                        if remote.port != DNS_PORT {
+                            return None;
+                        }
+                        match decode_dns_aaaa_answer(payload, tx_id) {
+                            Ok(ans) => Some(Ok(ans)),
+                            Err(MetalNetError::DnsFailed(ref m))
+                                if m.contains("transaction ID mismatch") =>
+                            {
+                                None
+                            }
+                            Err(e) => Some(Err(e)),
+                        }
+                    })
+                {
+                    if let Some(decoded) = res {
+                        found = Some(decoded);
+                        break;
+                    }
+                }
+                st.flush_egress();
+                found
+            };
+
+            if let Some(res) = answer {
+                let (ip, raw_ttl) = res?;
+                let ttl_secs = u64::from(raw_ttl).clamp(MIN_DNS_TTL_SECS, MAX_DNS_TTL_SECS);
+                let expires_at_ns = now()
+                    .as_nanos()
+                    .saturating_add(ttl_secs.saturating_mul(1_000_000_000));
+                let mut st = self.state.borrow_mut();
+                if st.dns_cache_v6.len() >= MAX_DNS_CACHE_ENTRIES {
+                    st.dns_cache_v6.clear();
+                }
+                st.dns_cache_v6
+                    .insert(lower, DnsCacheEntryV6 { ip, expires_at_ns });
+                return Ok(ip);
+            }
+
+            let rem_ns = deadline_ns.saturating_sub(now().as_nanos());
+            sleep(Duration::from_nanos(rem_ns).min(Duration::from_millis(2))).await;
+        }
+    }
+
+    /// Resolves `host` to either an IPv4 or IPv6 [`IpAddress`].
+    pub async fn resolve_ip(&self, host: &str, timeout: Duration) -> Result<IpAddress, MetalNetError> {
+        if let Some(ip) = parse_ip_address(host) {
+            return Ok(ip);
+        }
+        let start_ns = now().as_nanos();
+        let deadline_ns =
+            start_ns.saturating_add(u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX));
+        match self.resolve_ipv4(host, timeout).await {
+            Ok(v4) => Ok(IpAddress::Ipv4(v4)),
+            Err(v4_err) => {
+                let has_v6 = self.stack.borrow().leased_ipv6().is_some();
+                let rem_ns = deadline_ns.saturating_sub(now().as_nanos());
+                if has_v6 && rem_ns > 0 {
+                    self.resolve_ipv6(host, Duration::from_nanos(rem_ns))
+                        .await
+                        .map(IpAddress::Ipv6)
+                        .or(Err(v4_err))
+                } else {
+                    Err(v4_err)
+                }
+            }
+        }
+    }
 }
 
 /// Core-local (`!Send`) cancel-safe outbound TCP stream backed by a shared
@@ -536,7 +785,7 @@ impl MetalDnsResolver {
 pub struct MetalTcpStream {
     stack: Rc<RefCell<MetalNetStack<'static>>>,
     handle: SocketHandle,
-    remote_ip: Ipv4Address,
+    remote_addr: IpAddress,
     remote_port: u16,
     local_port: u16,
     closed: bool,
@@ -546,7 +795,7 @@ pub struct MetalTcpStream {
 impl fmt::Debug for MetalTcpStream {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MetalTcpStream")
-            .field("remote_ip", &self.remote_ip)
+            .field("remote_addr", &self.remote_addr)
             .field("remote_port", &self.remote_port)
             .field("local_port", &self.local_port)
             .field("closed", &self.closed)
@@ -569,7 +818,7 @@ impl Drop for MetalTcpStream {
 }
 
 impl MetalTcpStream {
-    /// Connects a new outbound TCP stream to `remote_ip:remote_port` from
+    /// Connects a new outbound TCP stream to IPv4 `remote_ip:remote_port` from
     /// `local_port`, completing the 3-way TCP handshake within `timeout`.
     pub async fn connect(
         stack: Rc<RefCell<MetalNetStack<'static>>>,
@@ -580,16 +829,43 @@ impl MetalTcpStream {
         tx_buf_bytes: usize,
         timeout: Duration,
     ) -> Result<Self, MetalNetError> {
+        Self::connect_ip(
+            stack,
+            IpAddress::Ipv4(remote_ip),
+            remote_port,
+            local_port,
+            rx_buf_bytes,
+            tx_buf_bytes,
+            timeout,
+        )
+        .await
+    }
+
+    /// Connects a new outbound dual-stack TCP stream to IPv4 or IPv6
+    /// `remote_addr:remote_port` from `local_port` within `timeout`.
+    pub async fn connect_ip(
+        stack: Rc<RefCell<MetalNetStack<'static>>>,
+        remote_addr: IpAddress,
+        remote_port: u16,
+        local_port: u16,
+        rx_buf_bytes: usize,
+        tx_buf_bytes: usize,
+        timeout: Duration,
+    ) -> Result<Self, MetalNetError> {
         let deadline_ns = now()
             .as_nanos()
             .saturating_add(u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX));
 
-        // Wait for IPv4 address if DHCPv4 is still completing.
         loop {
             let ready = {
                 let mut st = stack.borrow_mut();
                 st.poll();
-                st.leased_ip().is_some()
+                match remote_addr {
+                    IpAddress::Ipv4(_) => st.leased_ip().is_some(),
+                    IpAddress::Ipv6(v6) => {
+                        v6.is_unicast_link_local() || st.leased_ipv6().is_some()
+                    }
+                }
             };
             if ready {
                 break;
@@ -611,11 +887,9 @@ impl MetalTcpStream {
             let h = st.sockets_mut().add(sock);
             let (cx, sockets) = st.context_and_sockets_mut();
             let tcp_sock = sockets.get_mut::<tcp::Socket<'_>>(h);
-            if let Err(err) = tcp_sock.connect(
-                cx,
-                IpEndpoint::new(IpAddress::Ipv4(remote_ip), remote_port),
-                local_port,
-            ) {
+            if let Err(err) =
+                tcp_sock.connect(cx, IpEndpoint::new(remote_addr, remote_port), local_port)
+            {
                 let _ = sockets.remove(h);
                 return Err(MetalNetError::ConnectFailed(format!(
                     "smoltcp TCP connect error: {err:?}"
@@ -628,7 +902,7 @@ impl MetalTcpStream {
         let stream = Self {
             stack: Rc::clone(&stack),
             handle,
-            remote_ip,
+            remote_addr,
             remote_port,
             local_port,
             closed: false,
@@ -647,7 +921,7 @@ impl MetalTcpStream {
                 TcpState::Established | TcpState::CloseWait => return Ok(stream),
                 TcpState::Closed | TcpState::TimeWait => {
                     return Err(MetalNetError::ConnectFailed(format!(
-                        "TCP connection to {remote_ip}:{remote_port} refused or reset"
+                        "TCP connection to {remote_addr}:{remote_port} refused or reset"
                     )));
                 }
                 _ => {}
@@ -661,8 +935,8 @@ impl MetalTcpStream {
         }
     }
 
-    /// Resolves `host` via `resolver` and connects an outbound TCP stream to
-    /// `host:port` with default `64 KiB` RX/TX buffers.
+    /// Resolves `host` via `resolver` and connects an outbound dual-stack TCP
+    /// stream to `host:port` with default `64 KiB` RX/TX buffers.
     pub async fn connect_host(
         resolver: &MetalDnsResolver,
         host: &str,
@@ -672,13 +946,13 @@ impl MetalTcpStream {
         let start_ns = now().as_nanos();
         let timeout_ns = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
         let deadline_ns = start_ns.saturating_add(timeout_ns);
-        let ip = resolver.resolve_ipv4(host, timeout).await?;
+        let ip = resolver.resolve_ip(host, timeout).await?;
         let rem_ns = deadline_ns.saturating_sub(now().as_nanos());
         if rem_ns == 0 {
             return Err(MetalNetError::Timeout);
         }
         let local_port = resolver.alloc_ephemeral_port();
-        Self::connect(
+        Self::connect_ip(
             Rc::clone(resolver.stack()),
             ip,
             port,
@@ -690,11 +964,21 @@ impl MetalTcpStream {
         .await
     }
 
-    /// Remote IPv4 endpoint address.
+    /// Remote IPv4 endpoint address (`0.0.0.0` if connected over IPv6; prefer [`Self::remote_addr`]).
     #[inline]
     #[must_use]
     pub const fn remote_ip(&self) -> Ipv4Address {
-        self.remote_ip
+        match self.remote_addr {
+            IpAddress::Ipv4(v4) => v4,
+            IpAddress::Ipv6(_) => Ipv4Address::UNSPECIFIED,
+        }
+    }
+
+    /// Remote IPv4 or IPv6 endpoint address.
+    #[inline]
+    #[must_use]
+    pub const fn remote_addr(&self) -> IpAddress {
+        self.remote_addr
     }
 
     /// Remote TCP port.

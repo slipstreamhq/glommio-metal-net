@@ -36,13 +36,13 @@ use http1_core::Http1Error;
 pub use http1_core::parse_http_date_unix_secs;
 use rustls::{ClientConfig, time_provider::TimeProvider};
 use rustls_pki_types::{ServerName, UnixTime};
-use smoltcp::wire::Ipv4Address;
+use smoltcp::wire::{IpAddress, Ipv4Address, Ipv6Address};
 
 use crate::{
     net_stack::MetalNetStack,
     tcp_client::{
         AWS_VPC_DNS_SERVER, MetalClientStream, MetalDnsResolver, MetalNetError, MetalTcpStream,
-        decode_dns_a_answer, encode_dns_query_bytes,
+        decode_dns_a_answer, encode_dns_query_bytes, parse_ipv6_address,
     },
 };
 
@@ -230,15 +230,17 @@ fn map_http1_error(err: Http1Error) -> HttpClientError {
 // URL Parser (Delegated to `http1-core`, Preserving S3 Dot Segments Verbatim)
 // ---------------------------------------------------------------------------
 
-/// Parsed `http://` or `https://` target URL for the IPv4 metal stack.
+/// Parsed `http://` or `https://` target URL for the dual-stack IPv4/IPv6 metal stack.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedUrl {
     /// `true` for `https://`, `false` for `http://`.
     pub is_https: bool,
-    /// Lowercase ASCII host (IPv4 literal or DNS hostname).
+    /// Lowercase ASCII host (IPv4 literal, unbracketed IPv6 literal, or DNS hostname).
     pub host: String,
     /// Parsed IPv4 address if `host` is a dotted-quad literal.
     pub ipv4: Option<Ipv4Address>,
+    /// Parsed IPv6 address if `host` was a bracketed IPv6 literal.
+    pub ipv6: Option<Ipv6Address>,
     /// Target TCP port (`80` / `443` by default).
     pub port: u16,
     /// Canonical `Host` header value (omitting default port `80` / `443`).
@@ -249,22 +251,38 @@ pub struct ParsedUrl {
 }
 
 impl ParsedUrl {
-    /// Parses and validates an IPv4/DNS `http://` or `https://` URL via [`http1_core::ParsedUrl`].
+    /// Parses and validates an IPv4/IPv6/DNS `http://` or `https://` URL via [`http1_core::ParsedUrl`].
     pub fn parse(raw: &str) -> Result<Self, HttpClientError> {
         let core = http1_core::ParsedUrl::parse(raw).map_err(map_http1_error)?;
-        if core.is_ipv6 {
-            return Err(HttpClientError::InvalidUrl(String::from(
-                "IPv6 literals are not supported by the IPv4 metal stack",
-            )));
-        }
+        let ipv6 = if core.is_ipv6 {
+            Some(parse_ipv6_address(&core.host).ok_or_else(|| {
+                HttpClientError::InvalidUrl(format!("invalid IPv6 literal `{}`", core.host))
+            })?)
+        } else {
+            None
+        };
         Ok(Self {
             is_https: core.is_https,
             host: core.host,
             ipv4: core.ipv4.map(Ipv4Address::from_octets),
+            ipv6,
             port: core.port,
             host_header: core.host_header,
             target: core.target,
         })
+    }
+
+    /// Returns the parsed literal IPv4 or IPv6 address, if the URL host is an IP literal.
+    #[inline]
+    #[must_use]
+    pub const fn ip(&self) -> Option<IpAddress> {
+        if let Some(v4) = self.ipv4 {
+            Some(IpAddress::Ipv4(v4))
+        } else if let Some(v6) = self.ipv6 {
+            Some(IpAddress::Ipv6(v6))
+        } else {
+            None
+        }
     }
 
     fn to_core(&self) -> http1_core::ParsedUrl {
@@ -272,7 +290,7 @@ impl ParsedUrl {
             is_https: self.is_https,
             host: self.host.clone(),
             ipv4: self.ipv4.map(|ip| ip.octets()),
-            is_ipv6: false,
+            is_ipv6: self.ipv6.is_some(),
             port: self.port,
             host_header: self.host_header.clone(),
             authority: self.host_header.clone(),
@@ -630,13 +648,17 @@ impl MetalHttpClient {
         let timeout_ns = u64::try_from(req.timeout.as_nanos()).unwrap_or(u64::MAX);
         let deadline_ns = start_ns.saturating_add(timeout_ns);
 
-        let remote_ip = match parsed.ipv4 {
+        let remote_ip = match parsed.ip() {
             Some(ip) => ip,
-            None => self.resolve_ipv4(&parsed.host, deadline_ns).await?,
+            None => self
+                .resolver
+                .resolve_ip(&parsed.host, remaining_timeout(deadline_ns)?)
+                .await
+                .map_err(map_metal_net_err)?,
         };
 
         let local_port = self.resolver.alloc_ephemeral_port();
-        let tcp = MetalTcpStream::connect(
+        let tcp = MetalTcpStream::connect_ip(
             Rc::clone(self.resolver.stack()),
             remote_ip,
             parsed.port,

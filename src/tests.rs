@@ -1644,3 +1644,264 @@ fn no_std_tls13_mtls_handshake_and_rogue_ca_rejection() {
     }
     assert!(rogue_rejected, "mTLS server must reject rogue CA client cert");
 }
+
+#[cfg(all(feature = "metal-net", feature = "http-client"))]
+#[test]
+fn ipv6_slaac_rss_dns_aaaa_url_and_dual_stack_smoltcp_work() {
+    use alloc::{vec, vec::Vec};
+    use smoltcp::wire::{IpAddress, IpCidr, Ipv4Address, Ipv4Cidr, Ipv6Address, Ipv6Cidr};
+
+    use crate::{
+        ParsedUrl, RssSteerConfig, SharedIpConfig, SharedRssSteer, build_icmpv6_router_solicit,
+        decode_dns_aaaa_answer, encode_dns_aaaa_query_bytes, eui64_link_local, eui64_slaac_address,
+        parse_icmpv6_router_advert, parse_ip_address, parse_ipv6_address,
+    };
+
+    // 1. EUI-64 link-local and SLAAC address derivation (RFC 4291).
+    let mac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
+    let ll = eui64_link_local(mac);
+    assert_eq!(
+        ll,
+        Ipv6Address::new(0xFE80, 0, 0, 0, 0x5054, 0x00FF, 0xFE12, 0x3456)
+    );
+    let prefix = Ipv6Address::new(0x2001, 0x0DB8, 0xCAFE, 0x0001, 0, 0, 0, 0);
+    let slaac = eui64_slaac_address(prefix, mac);
+    assert_eq!(
+        slaac,
+        Ipv6Address::new(0x2001, 0x0DB8, 0xCAFE, 0x0001, 0x5054, 0x00FF, 0xFE12, 0x3456)
+    );
+
+    // 2. ICMPv6 Router Solicitation packet & RFC 8200 checksum verification.
+    let rs = build_icmpv6_router_solicit(mac);
+    assert_eq!(&rs[0..6], &[0x33, 0x33, 0x00, 0x00, 0x00, 0x02]);
+    assert_eq!(&rs[12..14], &[0x86, 0xDD]);
+    assert_eq!(rs[20], 58); // ICMPv6
+    assert_eq!(rs[21], 255); // Hop Limit 255
+    assert_eq!(rs[54], 133); // Router Solicitation
+    let mut sum = 16u32 + 58u32;
+    let mut off = 22usize;
+    while off < 70 {
+        sum += u32::from(u16::from_be_bytes([rs[off], rs[off + 1]]));
+        off += 2;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    assert_eq!(sum as u16, 0xFFFF, "ICMPv6 RS checksum must verify");
+
+    // 3. ICMPv6 Router Advertisement parsing (RFC 4861 §6.1.2).
+    let mut ra = [0u8; 14 + 40 + 16 + 32];
+    ra[12..14].copy_from_slice(&[0x86, 0xDD]);
+    ra[14] = 0x60;
+    ra[18..20].copy_from_slice(&(48u16).to_be_bytes());
+    ra[20] = 58;
+    ra[21] = 255;
+    ra[22..38].copy_from_slice(&[0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    ra[54] = 134; // RA
+    ra[60..62].copy_from_slice(&1800u16.to_be_bytes());
+    // Prefix Information Option at offset 70 (32 bytes).
+    ra[70] = 3; // Type = Prefix Information
+    ra[71] = 4; // Length = 4 * 8 = 32B
+    ra[72] = 64; // prefix_len = 64
+    ra[73] = 0xC0; // L=1, A=1
+    ra[74..78].copy_from_slice(&86_400u32.to_be_bytes());
+    ra[86..102].copy_from_slice(&prefix.octets());
+    let parsed_ra = parse_icmpv6_router_advert(&ra).expect("valid RA");
+    assert_eq!(
+        parsed_ra.router,
+        Ipv6Address::new(0xFE80, 0, 0, 0, 0, 0, 0, 1)
+    );
+    assert_eq!(parsed_ra.router_lifetime_secs, 1800);
+    assert_eq!(parsed_ra.prefix, Some(Ipv6Cidr::new(prefix, 64)));
+
+    // Reject RA with hop_limit != 255 per RFC 4861 §6.1.2.
+    let mut bad_ra = ra;
+    bad_ra[21] = 64;
+    assert!(parse_icmpv6_router_advert(&bad_ra).is_none());
+
+    // 4. SharedIpConfig lock-free dual-stack IPv4 + IPv6 publish/clear independence.
+    let shared = SharedIpConfig::new();
+    let v4_cidr = Ipv4Cidr::new(Ipv4Address::new(10, 0, 1, 10), 24);
+    let v6_cidr = Ipv6Cidr::new(slaac, 64);
+    shared.publish(v4_cidr, Some(Ipv4Address::new(10, 0, 1, 1)));
+    shared.publish_ipv6(v6_cidr, Some(parsed_ra.router));
+    assert_eq!(
+        shared.snapshot().1,
+        Some((v4_cidr, Some(Ipv4Address::new(10, 0, 1, 1))))
+    );
+    assert_eq!(
+        shared.ipv6_snapshot().1,
+        Some((v6_cidr, Some(parsed_ra.router)))
+    );
+    shared.clear();
+    assert!(shared.snapshot().1.is_none());
+    assert_eq!(
+        shared.ipv6_snapshot().1,
+        Some((v6_cidr, Some(parsed_ra.router))),
+        "clearing IPv4 must preserve IPv6 config"
+    );
+
+    // 5. Dual-stack RSS frame classification (IPv6 UDP, TCP extra ports, ephemeral, ICMPv6 RA).
+    let steer = SharedRssSteer::with_core_count(
+        RssSteerConfig::default_client_steering()
+            .with_extra_udp_ports([7946, 7947, 0, 0])
+            .with_extra_tcp_ports([7948, 0, 0, 0]),
+        4,
+    );
+    assert_eq!(steer.target_core(&ra), Some(0)); // ICMPv6 RA -> Core 0
+    let mut v6_tcp_mux = [0u8; 74];
+    v6_tcp_mux[12..14].copy_from_slice(&[0x86, 0xDD]);
+    v6_tcp_mux[14] = 0x60;
+    v6_tcp_mux[20] = 6; // TCP
+    v6_tcp_mux[56..58].copy_from_slice(&7948u16.to_be_bytes());
+    assert_eq!(steer.target_core(&v6_tcp_mux), Some(0));
+    v6_tcp_mux[56..58].copy_from_slice(&8080u16.to_be_bytes());
+    assert_eq!(steer.target_core(&v6_tcp_mux), None); // App HTTP stays on RSS core
+    let core2_range = steer.ephemeral_range_for_core(2);
+    v6_tcp_mux[56..58].copy_from_slice(&core2_range.0.to_be_bytes());
+    assert_eq!(steer.target_core(&v6_tcp_mux), Some(2));
+
+    // 6. IPv6 URL parsing and DNS AAAA query/response round-trip.
+    let v6_url = ParsedUrl::parse("https://[2001:db8::42]:8443/v1/key?x=1").expect("v6 url");
+    assert!(v6_url.is_https);
+    assert_eq!(v6_url.port, 8443);
+    assert_eq!(v6_url.ipv4, None);
+    assert_eq!(
+        v6_url.ipv6,
+        Some(Ipv6Address::new(0x2001, 0x0DB8, 0, 0, 0, 0, 0, 0x42))
+    );
+    assert_eq!(
+        v6_url.ip(),
+        Some(IpAddress::Ipv6(Ipv6Address::new(
+            0x2001, 0x0DB8, 0, 0, 0, 0, 0, 0x42
+        )))
+    );
+    assert_eq!(
+        parse_ipv6_address("[fd00::1]"),
+        Some(Ipv6Address::new(0xFD00, 0, 0, 0, 0, 0, 0, 1))
+    );
+    assert_eq!(
+        parse_ip_address("fd00::2"),
+        Some(IpAddress::Ipv6(Ipv6Address::new(0xFD00, 0, 0, 0, 0, 0, 0, 2)))
+    );
+
+    let q_aaaa = encode_dns_aaaa_query_bytes("s3.dualstack.eu-north-1.amazonaws.com", 0xBEEF)
+        .expect("encode AAAA");
+    assert_eq!(&q_aaaa[q_aaaa.len() - 4..], &[0, 28, 0, 1]); // QTYPE=28 (AAAA), QCLASS=1
+    // Build matching DNS AAAA answer packet with compression pointer 0xC00C.
+    let mut ans = q_aaaa.clone();
+    ans[2..4].copy_from_slice(&0x8180u16.to_be_bytes()); // standard response, NOERROR
+    ans[6..8].copy_from_slice(&1u16.to_be_bytes()); // ANCOUNT = 1
+    ans.extend_from_slice(&[0xC0, 0x0C]); // name pointer
+    ans.extend_from_slice(&28u16.to_be_bytes()); // RTYPE = AAAA
+    ans.extend_from_slice(&1u16.to_be_bytes()); // RCLASS = IN
+    ans.extend_from_slice(&300u32.to_be_bytes()); // TTL = 300s
+    ans.extend_from_slice(&16u16.to_be_bytes()); // RDLENGTH = 16
+    let expected_v6 = Ipv6Address::new(0x2600, 0x1FA0, 0x8000, 1, 0, 0, 0, 0x99);
+    ans.extend_from_slice(&expected_v6.octets());
+    let (decoded_ip, ttl) = decode_dns_aaaa_answer(&ans, 0xBEEF).expect("decode AAAA");
+    assert_eq!(decoded_ip, expected_v6);
+    assert_eq!(ttl, 300);
+
+    // 7. Verify smoltcp Interface holds IPv4 + EUI-64 link-local + global IPv6 simultaneously,
+    //    preserves IPv6 CIDRs across IPv4 renewals (`iface-max-addr-count-4`), and delivers live
+    //    IPv6 UDP packets over NDP neighbor resolution.
+    struct DummyTx<'a>(&'a mut Vec<Vec<u8>>);
+    impl smoltcp::phy::TxToken for DummyTx<'_> {
+        fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
+            let mut b = vec![0u8; len];
+            let r = f(&mut b);
+            self.0.push(b);
+            r
+        }
+    }
+    struct DummyRx(Vec<u8>);
+    impl smoltcp::phy::RxToken for DummyRx {
+        fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
+            f(&self.0)
+        }
+    }
+    struct DummyPhy {
+        rx: Vec<Vec<u8>>,
+        tx: Vec<Vec<u8>>,
+    }
+    impl smoltcp::phy::Device for DummyPhy {
+        type RxToken<'a> = DummyRx;
+        type TxToken<'a> = DummyTx<'a>;
+        fn receive(&mut self, _: smoltcp::time::Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+            let p = self.rx.pop()?;
+            Some((DummyRx(p), DummyTx(&mut self.tx)))
+        }
+        fn transmit(&mut self, _: smoltcp::time::Instant) -> Option<Self::TxToken<'_>> {
+            Some(DummyTx(&mut self.tx))
+        }
+        fn capabilities(&self) -> smoltcp::phy::DeviceCapabilities {
+            let mut caps = smoltcp::phy::DeviceCapabilities::default();
+            caps.medium = smoltcp::phy::Medium::Ethernet;
+            caps.max_transmission_unit = 1500;
+            caps
+        }
+    }
+
+    let mut phy_a = DummyPhy { rx: Vec::new(), tx: Vec::new() };
+    let mut iface = smoltcp::iface::Interface::new(
+        smoltcp::iface::Config::new(smoltcp::wire::EthernetAddress(mac).into()),
+        &mut phy_a,
+        smoltcp::time::Instant::from_millis(0),
+    );
+    iface.update_ip_addrs(|addrs| {
+        addrs.push(IpCidr::Ipv6(Ipv6Cidr::new(ll, 64))).unwrap();
+        addrs.push(IpCidr::Ipv6(v6_cidr)).unwrap();
+        addrs.push(IpCidr::Ipv4(v4_cidr)).unwrap();
+    });
+    // Simulate DHCPv4 renewal retaining non-IPv4 CIDRs.
+    let renewed = Ipv4Cidr::new(Ipv4Address::new(10, 0, 1, 20), 24);
+    iface.update_ip_addrs(|addrs| {
+        addrs.retain(|c| !matches!(c, IpCidr::Ipv4(_)));
+        addrs.push(IpCidr::Ipv4(renewed)).unwrap();
+    });
+    assert!(iface.has_ip_addr(IpAddress::Ipv6(ll)));
+    assert!(iface.has_ip_addr(IpAddress::Ipv6(slaac)));
+    assert!(iface.has_ip_addr(IpAddress::Ipv4(Ipv4Address::new(10, 0, 1, 20))));
+    assert!(!iface.has_ip_addr(IpAddress::Ipv4(Ipv4Address::new(10, 0, 1, 10))));
+
+    // Live IPv6 UDP datagram round-trip across two dual-stack smoltcp interfaces (NDP NS/NA + UDP).
+    let mac_b = [0x52, 0x54, 0x00, 0x12, 0x34, 0x99];
+    let slaac_b = eui64_slaac_address(prefix, mac_b);
+    let mut phy_b = DummyPhy { rx: Vec::new(), tx: Vec::new() };
+    let mut iface_b = smoltcp::iface::Interface::new(
+        smoltcp::iface::Config::new(smoltcp::wire::EthernetAddress(mac_b).into()),
+        &mut phy_b,
+        smoltcp::time::Instant::from_millis(0),
+    );
+    iface_b.update_ip_addrs(|addrs| {
+        addrs
+            .push(IpCidr::Ipv6(Ipv6Cidr::new(eui64_link_local(mac_b), 64)))
+            .unwrap();
+        addrs.push(IpCidr::Ipv6(Ipv6Cidr::new(slaac_b, 64))).unwrap();
+    });
+    let mut socks_a = smoltcp::iface::SocketSet::new(vec![]);
+    let mut socks_b = smoltcp::iface::SocketSet::new(vec![]);
+    let mut udp_a = crate::MetalUdpSocket::bind(&mut socks_a, 7946, 4, 4).unwrap();
+    let mut udp_b = crate::MetalUdpSocket::bind(&mut socks_b, 7946, 4, 4).unwrap();
+    udp_a
+        .try_send(
+            &mut socks_a,
+            smoltcp::wire::IpEndpoint::new(IpAddress::Ipv6(slaac_b), 7946),
+            b"ipv6-raft-ping",
+        )
+        .unwrap();
+    let mut got: Option<(Vec<u8>, IpAddress)> = None;
+    for step in 0..20i64 {
+        let ts = smoltcp::time::Instant::from_millis(step * 10);
+        let _ = iface.poll(ts, &mut phy_a, &mut socks_a);
+        phy_b.rx.append(&mut phy_a.tx);
+        let _ = iface_b.poll(ts, &mut phy_b, &mut socks_b);
+        phy_a.rx.append(&mut phy_b.tx);
+        if let Some(pair) = udp_b.try_recv_in_place(&mut socks_b, |d, ep| (d.to_vec(), ep.addr)) {
+            got = Some(pair);
+            break;
+        }
+    }
+    assert_eq!(got, Some((b"ipv6-raft-ping".to_vec(), IpAddress::Ipv6(slaac))));
+}
