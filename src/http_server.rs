@@ -10,7 +10,9 @@ use alloc::{string::String, sync::Arc, vec, vec::Vec};
 use core::fmt;
 
 use bytes::BytesMut;
-use http1_core::{encode_response, find_header_end, parse_request_head};
+use http1_core::{
+    HttpResponse, OwnedHttpRequest, encode_response, find_header_end, parse_request_head,
+};
 pub use http1_core::{parse_query_usize, push_u64_ascii as push_u64_ascii_str};
 use rustls::ServerConfig;
 use smoltcp::{
@@ -110,6 +112,15 @@ impl<'a> HttpRequest<'a> {
     pub fn body_str(&self) -> Option<&'a str> {
         core::str::from_utf8(self.body).ok()
     }
+
+    /// Converts this zero-copy HTTP/1.1 request view into an owned portable
+    /// [`OwnedHttpRequest`] with parsed case-insensitive headers ready for
+    /// [`http1_core::PortableRouter`] or async service dispatch.
+    #[must_use]
+    pub fn to_owned_request(&self) -> OwnedHttpRequest {
+        OwnedHttpRequest::new(self.method, self.raw_path, self.body.to_vec())
+            .with_raw_headers(self.headers_raw)
+    }
 }
 
 /// Generation-checked handle identifying an HTTP connection awaiting an
@@ -148,6 +159,13 @@ impl HttpResponder<'_> {
     pub fn respond(&mut self, status: &str, content_type: &str, body: &[u8], keep_alive: bool) {
         self.responded = true;
         queue_http_response(self.slot, status, content_type, body, keep_alive);
+    }
+
+    /// Queues a portable [`HttpResponse`] including all validated custom response
+    /// headers (`Allow`, `ETag`, `traceparent`, `Set-Cookie`, etc.).
+    pub fn respond_http(&mut self, resp: &HttpResponse, keep_alive: bool) {
+        self.responded = true;
+        queue_http_response_obj(self.slot, resp, keep_alive);
     }
 
     /// Queues the contents currently formatted in [`Self::scratch`] as an
@@ -441,6 +459,24 @@ impl MetalHttpWsServer {
             return false;
         }
         queue_http_response(slot, status, content_type, body, token.keep_alive);
+        true
+    }
+
+    /// Completes a previously deferred HTTP request ([`HttpResponder::defer`])
+    /// using a portable [`HttpResponse`], preserving all validated extra headers
+    /// (`Allow`, `ETag`, `traceparent`, `Set-Cookie`, etc.).
+    pub fn complete_deferred_response(
+        &mut self,
+        token: HttpDeferredToken,
+        resp: &HttpResponse,
+    ) -> bool {
+        let Some(slot) = self.slots.get_mut(token.slot_index) else {
+            return false;
+        };
+        if slot.generation != token.generation || slot.mode != ConnMode::HttpDeferred {
+            return false;
+        }
+        queue_http_response_obj(slot, resp, token.keep_alive);
         true
     }
 
@@ -877,6 +913,15 @@ fn queue_http_response(
         Some("no-store"),
         &mut slot.tx_buf,
     );
+    slot.mode = if keep_alive {
+        ConnMode::HttpWriteKeepAlive
+    } else {
+        ConnMode::HttpWriteClose
+    };
+}
+
+fn queue_http_response_obj(slot: &mut ConnSlot, resp: &HttpResponse, keep_alive: bool) {
+    resp.encode_wire(keep_alive, &mut slot.tx_buf);
     slot.mode = if keep_alive {
         ConnMode::HttpWriteKeepAlive
     } else {

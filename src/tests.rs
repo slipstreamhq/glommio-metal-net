@@ -1905,3 +1905,163 @@ fn ipv6_slaac_rss_dns_aaaa_url_and_dual_stack_smoltcp_work() {
     }
     assert_eq!(got, Some((b"ipv6-raft-ping".to_vec(), IpAddress::Ipv6(slaac))));
 }
+
+#[cfg(feature = "http")]
+#[test]
+fn http_server_portable_request_response_headers_and_deferred_completion() {
+    use alloc::{format, string::String, vec, vec::Vec};
+    use http1_core::{HttpResponse, PortableRouter};
+    use smoltcp::wire::{EthernetAddress, IpAddress, IpCidr, Ipv4Address, Ipv4Cidr};
+
+    use crate::http_server::{HttpDeferredToken, HttpServerConfig, MetalHttpWsServer};
+
+    struct DummyTx<'a>(&'a mut Vec<Vec<u8>>);
+    impl smoltcp::phy::TxToken for DummyTx<'_> {
+        fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
+            let mut b = vec![0u8; len];
+            let r = f(&mut b);
+            self.0.push(b);
+            r
+        }
+    }
+    struct DummyRx(Vec<u8>);
+    impl smoltcp::phy::RxToken for DummyRx {
+        fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
+            f(&self.0)
+        }
+    }
+    struct DummyPhy {
+        rx: Vec<Vec<u8>>,
+        tx: Vec<Vec<u8>>,
+    }
+    impl smoltcp::phy::Device for DummyPhy {
+        type RxToken<'a> = DummyRx;
+        type TxToken<'a> = DummyTx<'a>;
+        fn receive(
+            &mut self,
+            _: smoltcp::time::Instant,
+        ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+            let p = self.rx.pop()?;
+            Some((DummyRx(p), DummyTx(&mut self.tx)))
+        }
+        fn transmit(&mut self, _: smoltcp::time::Instant) -> Option<Self::TxToken<'_>> {
+            Some(DummyTx(&mut self.tx))
+        }
+        fn capabilities(&self) -> smoltcp::phy::DeviceCapabilities {
+            let mut caps = smoltcp::phy::DeviceCapabilities::default();
+            caps.medium = smoltcp::phy::Medium::Ethernet;
+            caps.max_transmission_unit = 1500;
+            caps
+        }
+    }
+
+    let mac_srv = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+    let mac_cli = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
+    let ip_srv = Ipv4Address::new(10, 10, 0, 1);
+    let ip_cli = Ipv4Address::new(10, 10, 0, 2);
+
+    let mut phy_srv = DummyPhy {
+        rx: Vec::new(),
+        tx: Vec::new(),
+    };
+    let mut phy_cli = DummyPhy {
+        rx: Vec::new(),
+        tx: Vec::new(),
+    };
+    let mut iface_srv = smoltcp::iface::Interface::new(
+        smoltcp::iface::Config::new(EthernetAddress(mac_srv).into()),
+        &mut phy_srv,
+        smoltcp::time::Instant::from_millis(0),
+    );
+    iface_srv.update_ip_addrs(|a| {
+        a.push(IpCidr::Ipv4(Ipv4Cidr::new(ip_srv, 24))).unwrap();
+    });
+    let mut iface_cli = smoltcp::iface::Interface::new(
+        smoltcp::iface::Config::new(EthernetAddress(mac_cli).into()),
+        &mut phy_cli,
+        smoltcp::time::Instant::from_millis(0),
+    );
+    iface_cli.update_ip_addrs(|a| {
+        a.push(IpCidr::Ipv4(Ipv4Cidr::new(ip_cli, 24))).unwrap();
+    });
+
+    let mut socks_srv = smoltcp::iface::SocketSet::new(vec![]);
+    let mut socks_cli = smoltcp::iface::SocketSet::new(vec![]);
+    let mut server = MetalHttpWsServer::new(
+        &mut socks_srv,
+        None,
+        HttpServerConfig {
+            http_port: 8080,
+            http_slots: 2,
+            tls_slots: 0,
+            ..HttpServerConfig::default()
+        },
+    );
+
+    let cli_sock = smoltcp::socket::tcp::Socket::new(
+        smoltcp::socket::tcp::SocketBuffer::new(vec![0u8; 8192]),
+        smoltcp::socket::tcp::SocketBuffer::new(vec![0u8; 8192]),
+    );
+    let cli_h = socks_cli.add(cli_sock);
+    socks_cli
+        .get_mut::<smoltcp::socket::tcp::Socket<'_>>(cli_h)
+        .connect(iface_cli.context(), (IpAddress::Ipv4(ip_srv), 8080), 40_001)
+        .unwrap();
+
+    let router = PortableRouter::<()>::new().get("/items/:id", |ctx, _| async move {
+        let id = ctx.param("id").unwrap_or("");
+        let tok = ctx.header("x-token").unwrap_or("");
+        HttpResponse::ok_text(format!("{id}:{tok}"))
+            .try_with_header("X-Served-By", "metal-net")
+            .unwrap()
+    });
+
+    let mut sent_req = false;
+    let mut deferred: Option<(HttpDeferredToken, http1_core::OwnedHttpRequest)> = None;
+    let mut received = Vec::new();
+    for step in 0..40u64 {
+        let ts = smoltcp::time::Instant::from_millis((step * 10) as i64);
+        let _ = iface_cli.poll(ts, &mut phy_cli, &mut socks_cli);
+        phy_srv.rx.append(&mut phy_cli.tx);
+        let _ = iface_srv.poll(ts, &mut phy_srv, &mut socks_srv);
+        server.poll(
+            &mut socks_srv,
+            step * 10,
+            true,
+            |req, resp| {
+                let owned = req.to_owned_request();
+                let tok = resp.defer(req.keep_alive);
+                deferred = Some((tok, owned));
+            },
+            |_, _| {},
+        );
+        if let Some((tok, owned)) = deferred.take() {
+            let reply = futures_lite::future::block_on(router.dispatch(owned, &()));
+            assert!(server.complete_deferred_response(tok, &reply));
+        }
+        let _ = iface_srv.poll(ts, &mut phy_srv, &mut socks_srv);
+        phy_cli.rx.append(&mut phy_srv.tx);
+        let _ = iface_cli.poll(ts, &mut phy_cli, &mut socks_cli);
+
+        let cli = socks_cli.get_mut::<smoltcp::socket::tcp::Socket<'_>>(cli_h);
+        if !sent_req && cli.can_send() {
+            cli.send_slice(
+                b"GET /items/77 HTTP/1.1\r\nHost: metal\r\nX-Token: abc\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+            sent_req = true;
+        }
+        while cli.can_recv() {
+            let mut buf = [0u8; 512];
+            match cli.recv_slice(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => received.extend_from_slice(&buf[..n]),
+            }
+        }
+    }
+
+    let text = String::from_utf8(received).unwrap();
+    assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "got: {text}");
+    assert!(text.contains("X-Served-By: metal-net\r\n"), "got: {text}");
+    assert!(text.ends_with("\r\n\r\n77:abc"), "got: {text}");
+}
