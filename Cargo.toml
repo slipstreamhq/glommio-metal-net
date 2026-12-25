@@ -46,9 +46,9 @@ aws-s3 = ["http-client", "dep:cloud-auth-core", "dep:s3-core", "s3-core/cloud-au
 bytes = { version = "1", default-features = false, optional = true }
 cloud-auth-core = { git = "https://github.com/slipstreamhq/cloud-auth.git", rev = "41bb857", default-features = false, optional = true }
 ed25519-dalek = { version = "2", default-features = false, features = ["zeroize"], optional = true }
-glommio-metal-drivers = { git = "https://github.com/slipstreamhq/glommio-metal-drivers.git", rev = "c9017fb", default-features = false }
+glommio-metal-drivers = { git = "https://github.com/slipstreamhq/glommio-metal-drivers.git", rev = "46d5383", default-features = false }
 glommio-metal-hal = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "bc61b63", default-features = false, features = ["alloc"] }
-glommio-metal-runtime = { git = "https://github.com/slipstreamhq/glommio-metal-runtime.git", rev = "d48eeb5", default-features = false, optional = true }
+glommio-metal-runtime = { git = "https://github.com/slipstreamhq/glommio-metal-runtime.git", rev = "9331cee", default-features = false, optional = true }
 http1-core = { git = "https://github.com/slipstreamhq/http1-core.git", rev = "1a699c6", default-features = false, optional = true }
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "sha256"], optional = true }
 p384 = { version = "0.13", default-features = false, features = ["ecdsa", "sha384"], optional = true }
@@ -56,7 +56,7 @@ quic-core = { git = "https://github.com/slipstreamhq/quic-core.git", rev = "feb7
 rsa = { version = "0.9", default-features = false, features = ["sha2", "u64_digit"], optional = true }
 rustls = { version = "0.23", default-features = false, optional = true }
 rustls-pki-types = { version = "1.12", default-features = false, features = ["alloc"], optional = true }
-s3-core = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "9208dad", default-features = false, optional = true }
+s3-core = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "de6b0df", default-features = false, optional = true }
 sha2 = { version = "0.10", default-features = false, features = ["oid"], optional = true }
 smoltcp = { version = "0.12", default-features = false, features = ["alloc", "medium-ethernet", "multicast", "proto-ipv4", "proto-ipv6", "iface-max-addr-count-4", "iface-max-route-count-4", "iface-neighbor-cache-count-16", "iface-max-multicast-group-count-8", "socket-tcp", "socket-udp"], optional = true }
 webpki-roots = { version = "1", optional = true }
