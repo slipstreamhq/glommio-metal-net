@@ -28,12 +28,16 @@ use crate::net_stack::configure_low_latency_tcp;
 #[cfg(feature = "tls")]
 use crate::tls::MetalTlsSession;
 
+/// Maximum concurrent TCP/TLS slots supported by [`MetalStreamServer`] per
+/// core (backed by a 256-bit `[u64; 4]` active-slot bitmask).
+pub const MAX_STREAM_SERVER_SLOTS: usize = 256;
+
 /// Configuration for [`MetalStreamServer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamServerConfig {
     /// Listening TCP port.
     pub port: u16,
-    /// Number of concurrent listening TCP slots (`1..=64`).
+    /// Number of concurrent listening TCP slots (`1..=256`).
     pub slots: usize,
     /// Per-socket TCP receive buffer size in bytes (default `32 KiB`).
     pub tcp_rx_buf_bytes: usize,
@@ -95,10 +99,10 @@ impl StreamSlot {
 }
 
 /// Multi-connection non-blocking TCP / TLS 1.3 (or mTLS) byte-stream acceptor
-/// over fixed `smoltcp` TCP socket slots.
+/// over fixed `smoltcp` TCP socket slots (up to `256` slots per core).
 pub struct MetalStreamServer {
     slots: Vec<StreamSlot>,
-    active_mask: u64,
+    active_mask: [u64; 4],
     #[cfg(feature = "tls")]
     tls_config: Option<Arc<ServerConfig>>,
     cfg: StreamServerConfig,
@@ -118,7 +122,7 @@ impl fmt::Debug for MetalStreamServer {
         f.debug_struct("MetalStreamServer")
             .field("port", &self.cfg.port)
             .field("slots", &self.slots.len())
-            .field("active_slots", &self.active_mask.count_ones())
+            .field("active_slots", &self.active_slots())
             .field("tls_enabled", &tls_enabled)
             .field("timed_out_connections", &self.timed_out_connections)
             .field("rejected_connections", &self.rejected_connections)
@@ -126,12 +130,27 @@ impl fmt::Debug for MetalStreamServer {
     }
 }
 
+#[inline]
+const fn full_stream_mask_256(num_slots: usize) -> [u64; 4] {
+    let mut mask = [0u64; 4];
+    let mut w = 0usize;
+    while w < 4 {
+        let base = w * 64;
+        if num_slots > base {
+            let rem = num_slots - base;
+            mask[w] = if rem >= 64 { u64::MAX } else { (1u64 << rem) - 1 };
+        }
+        w += 1;
+    }
+    mask
+}
+
 impl MetalStreamServer {
-    /// Allocates `cfg.slots` (`1..=64`) listening TCP sockets on `cfg.port`,
+    /// Allocates `cfg.slots` (`1..=256`) listening TCP sockets on `cfg.port`,
     /// optionally enforcing TLS 1.3 / mTLS via `tls_config`.
     ///
     /// # Panics
-    /// Panics if `cfg.slots == 0` or `cfg.slots > 64`.
+    /// Panics if `cfg.slots == 0` or `cfg.slots > MAX_STREAM_SERVER_SLOTS` (`256`).
     #[cfg(feature = "tls")]
     pub fn new(
         sockets: &mut SocketSet<'_>,
@@ -139,8 +158,8 @@ impl MetalStreamServer {
         cfg: StreamServerConfig,
     ) -> Self {
         assert!(
-            (1..=64).contains(&cfg.slots),
-            "MetalStreamServer requires 1..=64 slots"
+            (1..=MAX_STREAM_SERVER_SLOTS).contains(&cfg.slots),
+            "MetalStreamServer requires 1..=256 slots"
         );
         let mut slots = Vec::with_capacity(cfg.slots);
         for _ in 0..cfg.slots {
@@ -153,7 +172,7 @@ impl MetalStreamServer {
         }
         Self {
             slots,
-            active_mask: 0,
+            active_mask: [0; 4],
             tls_config,
             cfg,
             timed_out_connections: 0,
@@ -163,15 +182,15 @@ impl MetalStreamServer {
         }
     }
 
-    /// Allocates `cfg.slots` (`1..=64`) plaintext listening TCP sockets on `cfg.port`.
+    /// Allocates `cfg.slots` (`1..=256`) plaintext listening TCP sockets on `cfg.port`.
     ///
     /// # Panics
-    /// Panics if `cfg.slots == 0` or `cfg.slots > 64`.
+    /// Panics if `cfg.slots == 0` or `cfg.slots > MAX_STREAM_SERVER_SLOTS` (`256`).
     #[cfg(not(feature = "tls"))]
     pub fn new_plain(sockets: &mut SocketSet<'_>, cfg: StreamServerConfig) -> Self {
         assert!(
-            (1..=64).contains(&cfg.slots),
-            "MetalStreamServer requires 1..=64 slots"
+            (1..=MAX_STREAM_SERVER_SLOTS).contains(&cfg.slots),
+            "MetalStreamServer requires 1..=256 slots"
         );
         let mut slots = Vec::with_capacity(cfg.slots);
         for _ in 0..cfg.slots {
@@ -184,7 +203,7 @@ impl MetalStreamServer {
         }
         Self {
             slots,
-            active_mask: 0,
+            active_mask: [0; 4],
             cfg,
             timed_out_connections: 0,
             rejected_connections: 0,
@@ -220,7 +239,10 @@ impl MetalStreamServer {
     #[inline]
     #[must_use]
     pub const fn active_slots(&self) -> u32 {
-        self.active_mask.count_ones()
+        self.active_mask[0].count_ones()
+            + self.active_mask[1].count_ones()
+            + self.active_mask[2].count_ones()
+            + self.active_mask[3].count_ones()
     }
 
     /// Total connections evicted due to handshake or idle timeouts.
@@ -244,7 +266,7 @@ impl MetalStreamServer {
             sock.abort();
             let _ = sock.listen(self.cfg.port);
             slot.reset();
-            self.active_mask &= !(1u64 << slot_idx);
+            self.active_mask[slot_idx / 64] &= !(1u64 << (slot_idx % 64));
         }
     }
 
@@ -268,20 +290,18 @@ impl MetalStreamServer {
         let mut outcome = StreamPollOutcome::default();
         let slot_count = self.slots.len();
 
-        let mut mask = if scan_listeners {
-            if slot_count == 64 {
-                u64::MAX
-            } else {
-                (1u64 << slot_count) - 1
-            }
+        let scan_masks = if scan_listeners {
+            full_stream_mask_256(slot_count)
         } else {
             self.active_mask
         };
 
+        for (word_idx, mut mask) in scan_masks.into_iter().enumerate() {
         while mask != 0 {
-            let idx = mask.trailing_zeros() as usize;
+            let bit_idx = mask.trailing_zeros() as usize;
             mask &= mask - 1;
-            let bit = 1u64 << idx;
+            let idx = word_idx * 64 + bit_idx;
+            let bit = 1u64 << bit_idx;
 
             let slot = &mut self.slots[idx];
             let sock = sockets.get_mut::<tcp::Socket<'_>>(slot.handle);
@@ -290,7 +310,7 @@ impl MetalStreamServer {
             if matches!(state, TcpState::Listen) {
                 if slot.was_active {
                     slot.reset();
-                    self.active_mask &= !bit;
+                    self.active_mask[word_idx] &= !bit;
                     on_closed(idx);
                 }
                 continue;
@@ -301,7 +321,7 @@ impl MetalStreamServer {
                     sock.abort();
                     let _ = sock.listen(self.cfg.port);
                     slot.reset();
-                    self.active_mask &= !bit;
+                    self.active_mask[word_idx] &= !bit;
                     on_closed(idx);
                 }
                 continue;
@@ -316,7 +336,7 @@ impl MetalStreamServer {
                     sock.abort();
                     let _ = sock.listen(self.cfg.port);
                     slot.reset();
-                    self.active_mask &= !bit;
+                    self.active_mask[word_idx] &= !bit;
                     self.rejected_connections = self.rejected_connections.saturating_add(1);
                     outcome.rejected_peers += 1;
                     continue;
@@ -325,7 +345,7 @@ impl MetalStreamServer {
                 slot.remote = Some(remote);
                 slot.connected_at_ms = now_ms;
                 slot.last_activity_ms = now_ms;
-                self.active_mask |= bit;
+                self.active_mask[word_idx] |= bit;
 
                 #[cfg(feature = "tls")]
                 if let Some(ref tls_cfg) = self.tls_config {
@@ -335,7 +355,7 @@ impl MetalStreamServer {
                             sock.abort();
                             let _ = sock.listen(self.cfg.port);
                             slot.reset();
-                            self.active_mask &= !bit;
+                            self.active_mask[word_idx] &= !bit;
                             on_closed(idx);
                             continue;
                         }
@@ -365,7 +385,7 @@ impl MetalStreamServer {
                 sock.abort();
                 let _ = sock.listen(self.cfg.port);
                 slot.reset();
-                self.active_mask &= !bit;
+                self.active_mask[word_idx] &= !bit;
                 self.timed_out_connections = self.timed_out_connections.saturating_add(1);
                 on_closed(idx);
                 continue;
@@ -500,9 +520,10 @@ impl MetalStreamServer {
                 sock.abort();
                 let _ = sock.listen(self.cfg.port);
                 slot.reset();
-                self.active_mask &= !bit;
+                self.active_mask[word_idx] &= !bit;
                 on_closed(idx);
             }
+        }
         }
 
         outcome

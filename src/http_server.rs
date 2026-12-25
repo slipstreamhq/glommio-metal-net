@@ -29,6 +29,10 @@ use crate::{
     tls::MetalTlsSession,
 };
 
+/// Maximum total concurrent TCP/TLS slots supported by [`MetalHttpWsServer`]
+/// per core (backed by a 256-bit `[u64; 4]` active-slot bitmask).
+pub const MAX_HTTP_SERVER_SLOTS: usize = 256;
+
 /// Configuration for [`MetalHttpWsServer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HttpServerConfig {
@@ -36,7 +40,7 @@ pub struct HttpServerConfig {
     pub http_port: u16,
     /// TLS 1.3 HTTPS + WSS listening port (default `8443`).
     pub tls_port: u16,
-    /// Number of concurrent plaintext TCP listener slots (`http_slots + tls_slots <= 64`).
+    /// Number of concurrent plaintext TCP listener slots (`http_slots + tls_slots <= 256`).
     pub http_slots: usize,
     /// Number of concurrent TLS 1.3 TCP listener slots (active when `tls_config.is_some()`).
     pub tls_slots: usize,
@@ -301,11 +305,12 @@ impl ConnSlot {
 }
 
 /// Reusable multi-connection HTTP/1.1 + TLS 1.3 HTTPS + WebSocket (`WS`/`WSS`)
-/// server backed by fixed pools of `smoltcp` TCP sockets, 64-bit active-slot
-/// bitmask tracking, deferred `TimeWait` recycling, and idle timeout eviction.
+/// server backed by fixed pools of `smoltcp` TCP sockets, 256-bit (`[u64; 4]`)
+/// active-slot bitmask tracking, deferred `TimeWait` recycling, and idle timeout
+/// eviction.
 pub struct MetalHttpWsServer {
     slots: Vec<ConnSlot>,
-    active_mask: u64,
+    active_mask: [u64; 4],
     ws_clients: usize,
     tls_config: Option<Arc<ServerConfig>>,
     cfg: HttpServerConfig,
@@ -318,9 +323,10 @@ pub struct MetalHttpWsServer {
 
 impl fmt::Debug for MetalHttpWsServer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let active_slots: u32 = self.active_mask.iter().map(|w| w.count_ones()).sum();
         f.debug_struct("MetalHttpWsServer")
             .field("slots", &self.slots.len())
-            .field("active_slots", &self.active_mask.count_ones())
+            .field("active_slots", &active_slots)
             .field("ws_clients", &self.ws_clients)
             .field("tls_enabled", &self.tls_config.is_some())
             .field("total_requests_served", &self.total_requests_served)
@@ -330,11 +336,26 @@ impl fmt::Debug for MetalHttpWsServer {
     }
 }
 
+#[inline]
+const fn full_slot_mask_256(num_slots: usize) -> [u64; 4] {
+    let mut mask = [0u64; 4];
+    let mut w = 0usize;
+    while w < 4 {
+        let base = w * 64;
+        if num_slots > base {
+            let rem = num_slots - base;
+            mask[w] = if rem >= 64 { u64::MAX } else { (1u64 << rem) - 1 };
+        }
+        w += 1;
+    }
+    mask
+}
+
 impl MetalHttpWsServer {
     /// Allocates plaintext TCP listener slots on `cfg.http_port` and (when
     /// `tls_config` is `Some`) TLS 1.3 slots on `cfg.tls_port`.
     ///
-    /// Panics if `cfg.http_slots + active_tls_slots > 64`.
+    /// Panics if `cfg.http_slots + active_tls_slots > MAX_HTTP_SERVER_SLOTS` (`256`).
     pub fn new(
         sockets: &mut SocketSet<'_>,
         tls_config: Option<Arc<ServerConfig>>,
@@ -346,8 +367,8 @@ impl MetalHttpWsServer {
             0
         };
         assert!(
-            cfg.http_slots + active_tls_slots <= 64,
-            "MetalHttpWsServer supports at most 64 total TCP slots"
+            cfg.http_slots + active_tls_slots <= MAX_HTTP_SERVER_SLOTS,
+            "MetalHttpWsServer supports at most 256 total TCP slots"
         );
         let mut slots = Vec::with_capacity(cfg.http_slots + active_tls_slots);
         for _ in 0..cfg.http_slots {
@@ -370,7 +391,7 @@ impl MetalHttpWsServer {
         }
         Self {
             slots,
-            active_mask: 0,
+            active_mask: [0; 4],
             ws_clients: 0,
             tls_config,
             cfg,
@@ -486,15 +507,18 @@ impl MetalHttpWsServer {
             return;
         }
         let frame = encode_ws_frame(true, OPCODE_TEXT, None, text.as_bytes());
-        let mut mask = self.active_mask;
-        while mask != 0 {
-            let idx = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            let slot = &mut self.slots[idx];
-            if slot.mode == ConnMode::WebSocket
-                && slot.tx_buf.len().saturating_sub(slot.tx_off) <= self.cfg.max_ws_tx_backlog
-            {
-                slot.tx_buf.extend_from_slice(&frame);
+        for word_idx in 0..4 {
+            let mut mask = self.active_mask[word_idx];
+            while mask != 0 {
+                let bit_idx = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let idx = word_idx * 64 + bit_idx;
+                let slot = &mut self.slots[idx];
+                if slot.mode == ConnMode::WebSocket
+                    && slot.tx_buf.len().saturating_sub(slot.tx_off) <= self.cfg.max_ws_tx_backlog
+                {
+                    slot.tx_buf.extend_from_slice(&frame);
+                }
             }
         }
     }
@@ -513,22 +537,18 @@ impl MetalHttpWsServer {
         let mut outcome = HttpPollOutcome::default();
         let mut tmp = [0u8; 4096];
         let num_slots = self.slots.len();
-        let all_slots_mask = if num_slots >= 64 {
-            u64::MAX
-        } else {
-            (1u64 << num_slots) - 1
-        };
-
-        let mut scan_mask = if scan_listeners {
-            all_slots_mask
+        let scan_masks = if scan_listeners {
+            full_slot_mask_256(num_slots)
         } else {
             self.active_mask
         };
 
+        for (word_idx, mut scan_mask) in scan_masks.into_iter().enumerate() {
         while scan_mask != 0 {
-            let idx = scan_mask.trailing_zeros() as usize;
+            let bit_idx = scan_mask.trailing_zeros() as usize;
             scan_mask &= scan_mask - 1;
-            let bit = 1u64 << idx;
+            let idx = word_idx * 64 + bit_idx;
+            let bit = 1u64 << bit_idx;
             let slot = &mut self.slots[idx];
             let sock = sockets.get_mut::<tcp::Socket<'_>>(slot.handle);
 
@@ -540,7 +560,7 @@ impl MetalHttpWsServer {
                 slot.reset();
                 configure_low_latency_tcp(sock);
                 let _ = sock.listen(slot.port);
-                self.active_mask &= !bit;
+                self.active_mask[word_idx] &= !bit;
                 continue;
             }
 
@@ -552,7 +572,7 @@ impl MetalHttpWsServer {
                     }
                     slot.reset();
                 }
-                self.active_mask &= !bit;
+                self.active_mask[word_idx] &= !bit;
                 continue;
             }
             if state == TcpState::Closed {
@@ -562,16 +582,16 @@ impl MetalHttpWsServer {
                 slot.reset();
                 configure_low_latency_tcp(sock);
                 let _ = sock.listen(slot.port);
-                self.active_mask &= !bit;
+                self.active_mask[word_idx] &= !bit;
                 continue;
             }
             if state == TcpState::TimeWait {
                 slot.pending_recycle = true;
-                self.active_mask |= bit;
+                self.active_mask[word_idx] |= bit;
                 continue;
             }
 
-            self.active_mask |= bit;
+            self.active_mask[word_idx] |= bit;
             if !slot.was_active {
                 slot.was_active = true;
                 slot.last_activity_ms = now_ms;
@@ -892,6 +912,7 @@ impl MetalHttpWsServer {
             if slot.mode == ConnMode::HttpRead && !slot.rx_buf.is_empty() {
                 outcome.has_pending_work = true;
             }
+        }
         }
 
         outcome

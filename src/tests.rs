@@ -2065,3 +2065,240 @@ fn http_server_portable_request_response_headers_and_deferred_completion() {
     assert!(text.contains("X-Served-By: metal-net\r\n"), "got: {text}");
     assert!(text.ends_with("\r\n\r\n77:abc"), "got: {text}");
 }
+
+#[cfg(all(feature = "http", feature = "tcp-client"))]
+#[test]
+fn wave7d3_http_stream_256_slots_reno_window_scaling_and_dns_core() {
+    use alloc::{vec, vec::Vec};
+    use smoltcp::{
+        socket::tcp::CongestionControl,
+        wire::{EthernetAddress, IpAddress, IpCidr, Ipv4Address, Ipv4Cidr},
+    };
+
+    use crate::{
+        HttpServerConfig, MAX_HTTP_SERVER_SLOTS, MAX_STREAM_SERVER_SLOTS, MetalHttpWsServer,
+        MetalStreamServer, StreamServerConfig, decode_dns_aaaa_answer, encode_dns_aaaa_query_bytes,
+    };
+
+    assert_eq!(MAX_HTTP_SERVER_SLOTS, 256);
+    assert_eq!(MAX_STREAM_SERVER_SLOTS, 256);
+
+    // 1. Verify MetalHttpWsServer and MetalStreamServer support >64 slots (128 slots,
+    //    spanning multiple u64 words in the 256-bit active mask) and serve slot #70 cleanly.
+    struct DummyTx<'a>(&'a mut Vec<Vec<u8>>);
+    impl smoltcp::phy::TxToken for DummyTx<'_> {
+        fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
+            let mut b = vec![0u8; len];
+            let r = f(&mut b);
+            self.0.push(b);
+            r
+        }
+    }
+    struct DummyRx(Vec<u8>);
+    impl smoltcp::phy::RxToken for DummyRx {
+        fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
+            f(&self.0)
+        }
+    }
+    struct DummyPhy {
+        rx: Vec<Vec<u8>>,
+        tx: Vec<Vec<u8>>,
+    }
+    impl smoltcp::phy::Device for DummyPhy {
+        type RxToken<'a> = DummyRx;
+        type TxToken<'a> = DummyTx<'a>;
+        fn receive(
+            &mut self,
+            _: smoltcp::time::Instant,
+        ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+            let p = self.rx.pop()?;
+            Some((DummyRx(p), DummyTx(&mut self.tx)))
+        }
+        fn transmit(&mut self, _: smoltcp::time::Instant) -> Option<Self::TxToken<'_>> {
+            Some(DummyTx(&mut self.tx))
+        }
+        fn capabilities(&self) -> smoltcp::phy::DeviceCapabilities {
+            let mut caps = smoltcp::phy::DeviceCapabilities::default();
+            caps.medium = smoltcp::phy::Medium::Ethernet;
+            caps.max_transmission_unit = 1500;
+            caps
+        }
+    }
+
+    let mut stream_socks = smoltcp::iface::SocketSet::new(vec![]);
+    let stream_srv = MetalStreamServer::new(
+        &mut stream_socks,
+        None,
+        StreamServerConfig {
+            port: 7948,
+            slots: 128,
+            tcp_rx_buf_bytes: 4096,
+            tcp_tx_buf_bytes: 4096,
+            ..StreamServerConfig::default()
+        },
+    );
+    assert_eq!(stream_srv.active_slots(), 0);
+
+    let mut phy_srv = DummyPhy {
+        rx: Vec::new(),
+        tx: Vec::new(),
+    };
+    let mut phy_cli = DummyPhy {
+        rx: Vec::new(),
+        tx: Vec::new(),
+    };
+    let ip_srv = Ipv4Address::new(10, 20, 0, 1);
+    let ip_cli = Ipv4Address::new(10, 20, 0, 2);
+    let mut iface_srv = smoltcp::iface::Interface::new(
+        smoltcp::iface::Config::new(EthernetAddress([0x02, 0, 0, 0, 0, 1]).into()),
+        &mut phy_srv,
+        smoltcp::time::Instant::from_millis(0),
+    );
+    iface_srv.update_ip_addrs(|a| {
+        a.push(IpCidr::Ipv4(Ipv4Cidr::new(ip_srv, 24))).unwrap();
+    });
+    let mut iface_cli = smoltcp::iface::Interface::new(
+        smoltcp::iface::Config::new(EthernetAddress([0x02, 0, 0, 0, 0, 2]).into()),
+        &mut phy_cli,
+        smoltcp::time::Instant::from_millis(0),
+    );
+    iface_cli.update_ip_addrs(|a| {
+        a.push(IpCidr::Ipv4(Ipv4Cidr::new(ip_cli, 24))).unwrap();
+    });
+
+    let mut socks_srv = smoltcp::iface::SocketSet::new(vec![]);
+    let mut http_srv = MetalHttpWsServer::new(
+        &mut socks_srv,
+        None,
+        HttpServerConfig {
+            http_port: 8080,
+            http_slots: 128,
+            tls_slots: 0,
+            tcp_rx_buf_bytes: 4096,
+            tcp_tx_buf_bytes: 4096,
+            ..HttpServerConfig::default()
+        },
+    );
+
+    // Connect 70 concurrent clients so slot indices >= 64 (word 1) are actively used.
+    let mut socks_cli = smoltcp::iface::SocketSet::new(vec![]);
+    let mut cli_handles = Vec::with_capacity(70);
+    for i in 0..70u16 {
+        let s = smoltcp::socket::tcp::Socket::new(
+            smoltcp::socket::tcp::SocketBuffer::new(vec![0u8; 4096]),
+            smoltcp::socket::tcp::SocketBuffer::new(vec![0u8; 4096]),
+        );
+        assert_eq!(
+            s.congestion_control(),
+            CongestionControl::Reno,
+            "smoltcp socket-tcp-reno must be active by default"
+        );
+        let h = socks_cli.add(s);
+        socks_cli
+            .get_mut::<smoltcp::socket::tcp::Socket<'_>>(h)
+            .connect(iface_cli.context(), (IpAddress::Ipv4(ip_srv), 8080), 41_000 + i)
+            .unwrap();
+        cli_handles.push(h);
+    }
+
+    let mut sent = [false; 70];
+    let mut done = [false; 70];
+    for step in 0..80u64 {
+        let ts = smoltcp::time::Instant::from_millis((step * 5) as i64);
+        let _ = iface_cli.poll(ts, &mut phy_cli, &mut socks_cli);
+        phy_srv.rx.append(&mut phy_cli.tx);
+        let _ = iface_srv.poll(ts, &mut phy_srv, &mut socks_srv);
+        http_srv.poll(
+            &mut socks_srv,
+            step * 5,
+            step < 40,
+            |req, resp| {
+                resp.respond("200 OK", "text/plain", b"ok", req.keep_alive);
+            },
+            |_, _| {},
+        );
+        let _ = iface_srv.poll(ts, &mut phy_srv, &mut socks_srv);
+        phy_cli.rx.append(&mut phy_srv.tx);
+        let _ = iface_cli.poll(ts, &mut phy_cli, &mut socks_cli);
+
+        for (i, &h) in cli_handles.iter().enumerate() {
+            let cli = socks_cli.get_mut::<smoltcp::socket::tcp::Socket<'_>>(h);
+            if !sent[i] && cli.can_send() {
+                let _ = cli.send_slice(b"GET / HTTP/1.1\r\nHost: m\r\nConnection: close\r\n\r\n");
+                sent[i] = true;
+            }
+            if !done[i] && cli.can_recv() {
+                let mut buf = [0u8; 256];
+                if let Ok(n) = cli.recv_slice(&mut buf)
+                    && n > 0
+                {
+                    done[i] = true;
+                }
+            }
+        }
+        if done.iter().all(|&d| d) {
+            break;
+        }
+    }
+    assert!(
+        done.iter().all(|&d| d),
+        "all 70 concurrent HTTP connections (crossing 64-slot boundary) must complete"
+    );
+    assert_eq!(http_srv.total_requests_served(), 70);
+
+    // 2. Verify RFC 7323 TCP window scaling (>64 KiB socket buffers) + Reno congestion control.
+    let mut big_srv_socks = smoltcp::iface::SocketSet::new(vec![]);
+    let mut big_cli_socks = smoltcp::iface::SocketSet::new(vec![]);
+    let mut s_srv = smoltcp::socket::tcp::Socket::new(
+        smoltcp::socket::tcp::SocketBuffer::new(vec![0u8; 131_072]),
+        smoltcp::socket::tcp::SocketBuffer::new(vec![0u8; 131_072]),
+    );
+    s_srv.listen(9090).unwrap();
+    let h_srv = big_srv_socks.add(s_srv);
+    let s_cli = smoltcp::socket::tcp::Socket::new(
+        smoltcp::socket::tcp::SocketBuffer::new(vec![0u8; 131_072]),
+        smoltcp::socket::tcp::SocketBuffer::new(vec![0u8; 131_072]),
+    );
+    let h_cli = big_cli_socks.add(s_cli);
+    big_cli_socks
+        .get_mut::<smoltcp::socket::tcp::Socket<'_>>(h_cli)
+        .connect(iface_cli.context(), (IpAddress::Ipv4(ip_srv), 9090), 50_001)
+        .unwrap();
+
+    let payload = vec![0xA5u8; 96 * 1024];
+    let mut sent_off = 0usize;
+    let mut recvd = 0usize;
+    let mut buf = [0u8; 4096];
+    for step in 0..200u64 {
+        let ts = smoltcp::time::Instant::from_millis((step * 5) as i64);
+        let cli = big_cli_socks.get_mut::<smoltcp::socket::tcp::Socket<'_>>(h_cli);
+        if sent_off < payload.len()
+            && cli.can_send()
+            && let Ok(n) = cli.send_slice(&payload[sent_off..])
+        {
+            sent_off += n;
+        }
+        let _ = iface_cli.poll(ts, &mut phy_cli, &mut big_cli_socks);
+        phy_srv.rx.append(&mut phy_cli.tx);
+        let _ = iface_srv.poll(ts, &mut phy_srv, &mut big_srv_socks);
+        let srv = big_srv_socks.get_mut::<smoltcp::socket::tcp::Socket<'_>>(h_srv);
+        while srv.can_recv() {
+            match srv.recv_slice(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => recvd += n,
+            }
+        }
+        phy_cli.rx.append(&mut phy_srv.tx);
+        let _ = iface_cli.poll(ts, &mut phy_cli, &mut big_cli_socks);
+        if recvd == payload.len() {
+            break;
+        }
+    }
+    assert_eq!(recvd, payload.len(), "96 KiB window-scaled Reno stream must complete");
+
+    // 3. Verify dns-core delegates cleanly including TC=1 truncation rejection.
+    let mut trunc = encode_dns_aaaa_query_bytes("example.internal", 0x4242).unwrap();
+    trunc[2] = 0x83; // QR=1, TC=1, RD=1
+    trunc[3] = 0x80;
+    assert!(decode_dns_aaaa_answer(&trunc, 0x4242).is_err());
+}

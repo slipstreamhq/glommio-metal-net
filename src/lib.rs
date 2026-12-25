@@ -60,7 +60,7 @@ pub use crate::http_client::{
 #[cfg(feature = "http")]
 pub use crate::http_server::{
     HttpDeferredToken, HttpPollOutcome, HttpRequest, HttpResponder, HttpServerConfig,
-    MetalHttpWsServer, WsReply, parse_query_usize, push_u64_ascii_str,
+    MAX_HTTP_SERVER_SLOTS, MetalHttpWsServer, WsReply, parse_query_usize, push_u64_ascii_str,
 };
 #[cfg(feature = "smoltcp")]
 pub use crate::net_smoltcp::{
@@ -87,7 +87,9 @@ pub use crate::tcp_client::{
 #[cfg(all(feature = "tcp-client", feature = "tls-client"))]
 pub use crate::tcp_client::MetalTlsClientStream;
 #[cfg(feature = "metal-net")]
-pub use crate::tcp_server::{MetalStreamServer, StreamPollOutcome, StreamServerConfig};
+pub use crate::tcp_server::{
+    MAX_STREAM_SERVER_SLOTS, MetalStreamServer, StreamPollOutcome, StreamServerConfig,
+};
 #[cfg(feature = "tls-client")]
 pub use crate::tls::build_tls13_client_config_webpki;
 #[cfg(feature = "tls")]
@@ -104,6 +106,8 @@ pub use crate::tls::{
 pub use bytes;
 #[cfg(feature = "aws-s3")]
 pub use cloud_auth_core;
+#[cfg(feature = "tcp-client")]
+pub use dns_core;
 pub use glommio_metal_drivers;
 pub use glommio_metal_hal;
 #[cfg(feature = "metal-net")]

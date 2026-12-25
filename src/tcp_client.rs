@@ -14,22 +14,15 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::{
-    collections::BTreeMap,
-    format,
-    rc::Rc,
-    string::String,
-    vec,
-    vec::Vec,
-};
+use alloc::{format, rc::Rc, string::String, vec, vec::Vec};
 #[cfg(feature = "tls-client")]
 use alloc::{boxed::Box, sync::Arc};
-use core::{
-    cell::RefCell,
-    fmt,
-    time::Duration,
-};
+use core::{cell::RefCell, fmt, time::Duration};
 
+use dns_core::{
+    DnsCache, DnsCacheConfig, DnsCacheLookup, DnsClass, DnsError, DnsRecordData, RecordType,
+    ResponseCode, decode_response as dns_decode_response, encode_query as dns_encode_query,
+};
 use glommio_metal_runtime::{now, sleep, yield_now};
 #[cfg(feature = "tls-client")]
 use rustls::ClientConfig;
@@ -56,10 +49,9 @@ pub const DEFAULT_TCP_CLIENT_TX_BYTES: usize = 64 * 1024;
 
 const DNS_PORT: u16 = 53;
 const DNS_RETRY_INTERVAL: Duration = Duration::from_millis(250);
-const MIN_DNS_TTL_SECS: u64 = 10;
-const MAX_DNS_TTL_SECS: u64 = 300;
-const MAX_DNS_CACHE_ENTRIES: usize = 64;
-const MAX_DNS_POINTER_JUMPS: usize = 16;
+const MIN_DNS_TTL_SECS: u32 = 10;
+const MAX_DNS_TTL_SECS: u32 = 300;
+const MAX_DNS_CACHE_ENTRIES: usize = 128;
 
 /// Errors returned by [`MetalTcpStream`], [`MetalTlsClientStream`], and [`MetalDnsResolver`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -135,160 +127,33 @@ pub fn parse_ip_address(host: &str) -> Option<IpAddress> {
 }
 
 pub(crate) fn encode_dns_query_bytes(host: &str, tx_id: u16) -> Result<Vec<u8>, MetalNetError> {
-    encode_dns_query_bytes_qtype(host, tx_id, 1)
+    dns_encode_query(tx_id, host, RecordType::A)
+        .map_err(|err| MetalNetError::DnsFailed(format!("{err}")))
 }
 
-/// Encodes an RFC 3596 DNS `AAAA` (`QTYPE = 28`) query packet.
+/// Encodes an RFC 3596 DNS `AAAA` (`QTYPE = 28`) query packet via [`dns_core`].
 pub fn encode_dns_aaaa_query_bytes(host: &str, tx_id: u16) -> Result<Vec<u8>, MetalNetError> {
-    encode_dns_query_bytes_qtype(host, tx_id, 28)
-}
-
-fn encode_dns_query_bytes_qtype(
-    host: &str,
-    tx_id: u16,
-    qtype: u16,
-) -> Result<Vec<u8>, MetalNetError> {
-    let trimmed = host.trim_end_matches('.');
-    if trimmed.is_empty() || trimmed.len() > 253 {
-        return Err(MetalNetError::DnsFailed(format!(
-            "invalid DNS hostname length `{host}`"
-        )));
-    }
-    let mut pkt = Vec::with_capacity(12 + trimmed.len() + 6);
-    pkt.extend_from_slice(&tx_id.to_be_bytes());
-    pkt.extend_from_slice(&0x0100u16.to_be_bytes());
-    pkt.extend_from_slice(&1u16.to_be_bytes());
-    pkt.extend_from_slice(&0u16.to_be_bytes());
-    pkt.extend_from_slice(&0u16.to_be_bytes());
-    pkt.extend_from_slice(&0u16.to_be_bytes());
-    for label in trimmed.split('.') {
-        if label.is_empty()
-            || label.len() > 63
-            || !label
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
-            return Err(MetalNetError::DnsFailed(format!(
-                "invalid DNS label `{label}` in `{host}`"
-            )));
-        }
-        pkt.push(label.len() as u8);
-        pkt.extend_from_slice(label.as_bytes());
-    }
-    pkt.push(0);
-    pkt.extend_from_slice(&qtype.to_be_bytes());
-    pkt.extend_from_slice(&1u16.to_be_bytes());
-    Ok(pkt)
-}
-
-fn skip_dns_name(pkt: &[u8], start: usize) -> Result<usize, MetalNetError> {
-    let mut cur = start;
-    let mut jumped = false;
-    let mut after_first_ptr = 0usize;
-    let mut jumps = 0usize;
-    loop {
-        let Some(&len) = pkt.get(cur) else {
-            return Err(MetalNetError::DnsFailed(String::from(
-                "unexpected EOF skipping DNS name",
-            )));
-        };
-        if len == 0 {
-            return Ok(if jumped { after_first_ptr } else { cur + 1 });
-        }
-        if (len & 0xC0) == 0xC0 {
-            let Some(&lo) = pkt.get(cur + 1) else {
-                return Err(MetalNetError::DnsFailed(String::from(
-                    "truncated DNS compression pointer",
-                )));
-            };
-            jumps += 1;
-            if jumps > MAX_DNS_POINTER_JUMPS {
-                return Err(MetalNetError::DnsFailed(String::from(
-                    "DNS compression pointer loop detected",
-                )));
-            }
-            if !jumped {
-                after_first_ptr = cur + 2;
-                jumped = true;
-            }
-            let target = ((usize::from(len & 0x3F)) << 8) | usize::from(lo);
-            if target >= pkt.len() {
-                return Err(MetalNetError::DnsFailed(String::from(
-                    "DNS compression pointer out of bounds",
-                )));
-            }
-            cur = target;
-        } else if (len & 0xC0) == 0 {
-            let next = cur + 1 + usize::from(len);
-            if next > pkt.len() {
-                return Err(MetalNetError::DnsFailed(String::from(
-                    "DNS label extends past packet end",
-                )));
-            }
-            cur = next;
-        } else {
-            return Err(MetalNetError::DnsFailed(String::from(
-                "reserved DNS label flags",
-            )));
-        }
-    }
+    dns_encode_query(tx_id, host, RecordType::Aaaa)
+        .map_err(|err| MetalNetError::DnsFailed(format!("{err}")))
 }
 
 pub(crate) fn decode_dns_a_answer(
     pkt: &[u8],
     expected_tx_id: u16,
 ) -> Result<(Ipv4Address, u32), MetalNetError> {
-    if pkt.len() < 12 {
+    let msg = dns_decode_response(pkt, expected_tx_id)
+        .map_err(|err| MetalNetError::DnsFailed(format!("{err}")))?;
+    if msg.header.truncated {
         return Err(MetalNetError::DnsFailed(String::from(
-            "DNS response shorter than 12-byte header",
+            "DNS response truncated (TC=1)",
         )));
     }
-    let tx_id = u16::from_be_bytes([pkt[0], pkt[1]]);
-    if tx_id != expected_tx_id {
-        return Err(MetalNetError::DnsFailed(String::from(
-            "DNS response transaction ID mismatch",
-        )));
-    }
-    let flags = u16::from_be_bytes([pkt[2], pkt[3]]);
-    if (flags & 0x8000) == 0 || (flags & 0x0200) != 0 || (flags & 0x000F) != 0 {
-        return Err(MetalNetError::DnsFailed(format!(
-            "DNS response rejected (flags={flags:#06x})"
-        )));
-    }
-    let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
-    let ancount = u16::from_be_bytes([pkt[6], pkt[7]]) as usize;
-    let mut off = 12usize;
-    for _ in 0..qdcount {
-        off = skip_dns_name(pkt, off)?;
-        if off + 4 > pkt.len() {
-            return Err(MetalNetError::DnsFailed(String::from(
-                "truncated DNS question",
-            )));
+    for rr in &msg.answers {
+        if rr.rclass == DnsClass::In
+            && let DnsRecordData::A(octets) = rr.data
+        {
+            return Ok((Ipv4Address::from_octets(octets), rr.ttl));
         }
-        off += 4;
-    }
-    for _ in 0..ancount {
-        off = skip_dns_name(pkt, off)?;
-        if off + 10 > pkt.len() {
-            return Err(MetalNetError::DnsFailed(String::from(
-                "truncated DNS answer header",
-            )));
-        }
-        let rtype = u16::from_be_bytes([pkt[off], pkt[off + 1]]);
-        let rclass = u16::from_be_bytes([pkt[off + 2], pkt[off + 3]]);
-        let ttl = u32::from_be_bytes([pkt[off + 4], pkt[off + 5], pkt[off + 6], pkt[off + 7]]);
-        let rdlen = u16::from_be_bytes([pkt[off + 8], pkt[off + 9]]) as usize;
-        off += 10;
-        if off + rdlen > pkt.len() {
-            return Err(MetalNetError::DnsFailed(String::from(
-                "truncated DNS answer rdata",
-            )));
-        }
-        if rtype == 1 && rclass == 1 && rdlen == 4 {
-            let ip = Ipv4Address::from_octets([pkt[off], pkt[off + 1], pkt[off + 2], pkt[off + 3]]);
-            return Ok((ip, ttl));
-        }
-        off += rdlen;
     }
     Err(MetalNetError::DnsFailed(String::from(
         "DNS response contained no IPv4 A record",
@@ -296,77 +161,28 @@ pub(crate) fn decode_dns_a_answer(
 }
 
 /// Decodes the first RFC 3596 IPv6 `AAAA` (`RTYPE = 28`) answer record and its
-/// TTL from a raw UDP DNS response packet.
+/// TTL from a raw UDP DNS response packet via [`dns_core`].
 pub fn decode_dns_aaaa_answer(
     pkt: &[u8],
     expected_tx_id: u16,
 ) -> Result<(Ipv6Address, u32), MetalNetError> {
-    if pkt.len() < 12 {
+    let msg = dns_decode_response(pkt, expected_tx_id)
+        .map_err(|err| MetalNetError::DnsFailed(format!("{err}")))?;
+    if msg.header.truncated {
         return Err(MetalNetError::DnsFailed(String::from(
-            "DNS response shorter than 12-byte header",
+            "DNS response truncated (TC=1)",
         )));
     }
-    let tx_id = u16::from_be_bytes([pkt[0], pkt[1]]);
-    if tx_id != expected_tx_id {
-        return Err(MetalNetError::DnsFailed(String::from(
-            "DNS response transaction ID mismatch",
-        )));
-    }
-    let flags = u16::from_be_bytes([pkt[2], pkt[3]]);
-    if (flags & 0x8000) == 0 || (flags & 0x0200) != 0 || (flags & 0x000F) != 0 {
-        return Err(MetalNetError::DnsFailed(format!(
-            "DNS response rejected (flags={flags:#06x})"
-        )));
-    }
-    let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
-    let ancount = u16::from_be_bytes([pkt[6], pkt[7]]) as usize;
-    let mut off = 12usize;
-    for _ in 0..qdcount {
-        off = skip_dns_name(pkt, off)?;
-        if off + 4 > pkt.len() {
-            return Err(MetalNetError::DnsFailed(String::from(
-                "truncated DNS question",
-            )));
+    for rr in &msg.answers {
+        if rr.rclass == DnsClass::In
+            && let DnsRecordData::Aaaa(octets) = rr.data
+        {
+            return Ok((Ipv6Address::from_octets(octets), rr.ttl));
         }
-        off += 4;
-    }
-    for _ in 0..ancount {
-        off = skip_dns_name(pkt, off)?;
-        if off + 10 > pkt.len() {
-            return Err(MetalNetError::DnsFailed(String::from(
-                "truncated DNS answer header",
-            )));
-        }
-        let rtype = u16::from_be_bytes([pkt[off], pkt[off + 1]]);
-        let rclass = u16::from_be_bytes([pkt[off + 2], pkt[off + 3]]);
-        let ttl = u32::from_be_bytes([pkt[off + 4], pkt[off + 5], pkt[off + 6], pkt[off + 7]]);
-        let rdlen = u16::from_be_bytes([pkt[off + 8], pkt[off + 9]]) as usize;
-        off += 10;
-        if off + rdlen > pkt.len() {
-            return Err(MetalNetError::DnsFailed(String::from(
-                "truncated DNS answer rdata",
-            )));
-        }
-        if rtype == 28 && rclass == 1 && rdlen == 16 {
-            let mut octets = [0u8; 16];
-            octets.copy_from_slice(&pkt[off..off + 16]);
-            return Ok((Ipv6Address::from_octets(octets), ttl));
-        }
-        off += rdlen;
     }
     Err(MetalNetError::DnsFailed(String::from(
         "DNS response contained no IPv6 AAAA record",
     )))
-}
-
-struct DnsCacheEntry {
-    ip: Ipv4Address,
-    expires_at_ns: u64,
-}
-
-struct DnsCacheEntryV6 {
-    ip: Ipv6Address,
-    expires_at_ns: u64,
 }
 
 struct ResolverState {
@@ -374,8 +190,7 @@ struct ResolverState {
     port_end: u16,
     next_ephemeral_port: u16,
     next_tx_id: u16,
-    dns_cache: BTreeMap<String, DnsCacheEntry>,
-    dns_cache_v6: BTreeMap<String, DnsCacheEntryV6>,
+    dns_cache: DnsCache,
 }
 
 struct UdpRemoveGuard {
@@ -453,8 +268,12 @@ impl MetalDnsResolver {
                 port_end,
                 next_ephemeral_port: start_port,
                 next_tx_id: seed_u16 ^ 0x5A3C,
-                dns_cache: BTreeMap::new(),
-                dns_cache_v6: BTreeMap::new(),
+                dns_cache: DnsCache::new(DnsCacheConfig {
+                    max_entries: MAX_DNS_CACHE_ENTRIES,
+                    min_ttl_secs: 1,
+                    max_ttl_secs: 86_400,
+                    negative_ttl_secs: 30,
+                }),
             })),
         }
     }
@@ -489,28 +308,28 @@ impl MetalDnsResolver {
 
     /// Inserts a static hostname-to-IPv4 mapping into the TTL cache.
     pub fn insert_override(&self, host: &str, ip: Ipv4Address, ttl: Duration) {
-        let expires_at_ns = now()
-            .as_nanos()
-            .saturating_add(u64::try_from(ttl.as_nanos()).unwrap_or(u64::MAX));
-        let mut st = self.state.borrow_mut();
-        if st.dns_cache.len() >= MAX_DNS_CACHE_ENTRIES {
-            st.dns_cache.clear();
-        }
-        st.dns_cache
-            .insert(host.to_ascii_lowercase(), DnsCacheEntry { ip, expires_at_ns });
+        let ttl_secs = u32::try_from(ttl.as_secs()).unwrap_or(u32::MAX).max(1);
+        let now_ns = now().as_nanos();
+        self.state.borrow_mut().dns_cache.insert_records(
+            host,
+            RecordType::A,
+            vec![DnsRecordData::A(ip.octets())],
+            ttl_secs,
+            now_ns,
+        );
     }
 
     /// Inserts a static hostname-to-IPv6 mapping into the TTL cache.
     pub fn insert_override_v6(&self, host: &str, ip: Ipv6Address, ttl: Duration) {
-        let expires_at_ns = now()
-            .as_nanos()
-            .saturating_add(u64::try_from(ttl.as_nanos()).unwrap_or(u64::MAX));
-        let mut st = self.state.borrow_mut();
-        if st.dns_cache_v6.len() >= MAX_DNS_CACHE_ENTRIES {
-            st.dns_cache_v6.clear();
-        }
-        st.dns_cache_v6
-            .insert(host.to_ascii_lowercase(), DnsCacheEntryV6 { ip, expires_at_ns });
+        let ttl_secs = u32::try_from(ttl.as_secs()).unwrap_or(u32::MAX).max(1);
+        let now_ns = now().as_nanos();
+        self.state.borrow_mut().dns_cache.insert_records(
+            host,
+            RecordType::Aaaa,
+            vec![DnsRecordData::Aaaa(ip.octets())],
+            ttl_secs,
+            now_ns,
+        );
     }
 
     /// Waits until the shared [`MetalNetStack`] has an active IPv4 lease.
@@ -550,10 +369,18 @@ impl MetalDnsResolver {
             return Ok(ip);
         }
         let cur_ns = now().as_nanos();
-        if let Some(entry) = self.state.borrow().dns_cache.get(&lower)
-            && cur_ns < entry.expires_at_ns
-        {
-            return Ok(entry.ip);
+        match self.state.borrow().dns_cache.get(&lower, RecordType::A, cur_ns) {
+            DnsCacheLookup::Hit(records) => {
+                if let Some(DnsRecordData::A(octets)) = records.first() {
+                    return Ok(Ipv4Address::from_octets(*octets));
+                }
+            }
+            DnsCacheLookup::NegativeHit => {
+                return Err(MetalNetError::DnsFailed(format!(
+                    "negative cached NXDOMAIN for `{lower}`"
+                )));
+            }
+            DnsCacheLookup::Miss => {}
         }
 
         let deadline_ns = cur_ns.saturating_add(u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX));
@@ -598,20 +425,41 @@ impl MetalDnsResolver {
                     next_send_ns = cur.saturating_add(retry_ns);
                 }
                 st.poll();
-                let mut found: Option<Result<(Ipv4Address, u32), MetalNetError>> = None;
+                let mut found: Option<Result<(Ipv4Address, u32), (bool, MetalNetError)>> = None;
                 while let Some(res) =
                     udp_sock.try_recv_in_place(st.sockets_mut(), |payload, remote| {
                         if remote.port != DNS_PORT {
                             return None;
                         }
-                        match decode_dns_a_answer(payload, tx_id) {
-                            Ok(ans) => Some(Ok(ans)),
-                            Err(MetalNetError::DnsFailed(ref m))
-                                if m.contains("transaction ID mismatch") =>
-                            {
-                                None
+                        match dns_decode_response(payload, tx_id) {
+                            Err(DnsError::TransactionIdMismatch { .. }) => None,
+                            Err(DnsError::ResponseError(ResponseCode::NxDomain)) => {
+                                Some(Err((true, MetalNetError::DnsFailed(String::from("NXDOMAIN")))))
                             }
-                            Err(e) => Some(Err(e)),
+                            Err(err) => {
+                                Some(Err((false, MetalNetError::DnsFailed(format!("{err}")))))
+                            }
+                            Ok(msg) if msg.header.truncated => Some(Err((
+                                false,
+                                MetalNetError::DnsFailed(String::from(
+                                    "DNS response truncated (TC=1)",
+                                )),
+                            ))),
+                            Ok(msg) => {
+                                for rr in &msg.answers {
+                                    if rr.rclass == DnsClass::In
+                                        && let DnsRecordData::A(octets) = rr.data
+                                    {
+                                        return Some(Ok((Ipv4Address::from_octets(octets), rr.ttl)));
+                                    }
+                                }
+                                Some(Err((
+                                    false,
+                                    MetalNetError::DnsFailed(String::from(
+                                        "DNS response contained no IPv4 A record",
+                                    )),
+                                )))
+                            }
                         }
                     })
                 {
@@ -625,17 +473,29 @@ impl MetalDnsResolver {
             };
 
             if let Some(res) = answer {
-                let (ip, raw_ttl) = res?;
-                let ttl_secs = u64::from(raw_ttl).clamp(MIN_DNS_TTL_SECS, MAX_DNS_TTL_SECS);
-                let expires_at_ns = now()
-                    .as_nanos()
-                    .saturating_add(ttl_secs.saturating_mul(1_000_000_000));
-                let mut st = self.state.borrow_mut();
-                if st.dns_cache.len() >= MAX_DNS_CACHE_ENTRIES {
-                    st.dns_cache.clear();
+                match res {
+                    Ok((ip, raw_ttl)) => {
+                        let ttl_secs = raw_ttl.clamp(MIN_DNS_TTL_SECS, MAX_DNS_TTL_SECS);
+                        self.state.borrow_mut().dns_cache.insert_records(
+                            &lower,
+                            RecordType::A,
+                            vec![DnsRecordData::A(ip.octets())],
+                            ttl_secs,
+                            now().as_nanos(),
+                        );
+                        return Ok(ip);
+                    }
+                    Err((is_nxdomain, err)) => {
+                        if is_nxdomain {
+                            self.state.borrow_mut().dns_cache.insert_negative(
+                                &lower,
+                                RecordType::A,
+                                now().as_nanos(),
+                            );
+                        }
+                        return Err(err);
+                    }
                 }
-                st.dns_cache.insert(lower, DnsCacheEntry { ip, expires_at_ns });
-                return Ok(ip);
             }
 
             let rem_ns = deadline_ns.saturating_sub(now().as_nanos());
@@ -655,10 +515,18 @@ impl MetalDnsResolver {
             return Ok(ip);
         }
         let cur_ns = now().as_nanos();
-        if let Some(entry) = self.state.borrow().dns_cache_v6.get(&lower)
-            && cur_ns < entry.expires_at_ns
-        {
-            return Ok(entry.ip);
+        match self.state.borrow().dns_cache.get(&lower, RecordType::Aaaa, cur_ns) {
+            DnsCacheLookup::Hit(records) => {
+                if let Some(DnsRecordData::Aaaa(octets)) = records.first() {
+                    return Ok(Ipv6Address::from_octets(*octets));
+                }
+            }
+            DnsCacheLookup::NegativeHit => {
+                return Err(MetalNetError::DnsFailed(format!(
+                    "negative cached NXDOMAIN for `{lower}`"
+                )));
+            }
+            DnsCacheLookup::Miss => {}
         }
 
         let deadline_ns =
@@ -704,20 +572,44 @@ impl MetalDnsResolver {
                     next_send_ns = cur.saturating_add(retry_ns);
                 }
                 st.poll();
-                let mut found: Option<Result<(Ipv6Address, u32), MetalNetError>> = None;
+                let mut found: Option<Result<(Ipv6Address, u32), (bool, MetalNetError)>> = None;
                 while let Some(res) =
                     udp_sock.try_recv_in_place(st.sockets_mut(), |payload, remote| {
                         if remote.port != DNS_PORT {
                             return None;
                         }
-                        match decode_dns_aaaa_answer(payload, tx_id) {
-                            Ok(ans) => Some(Ok(ans)),
-                            Err(MetalNetError::DnsFailed(ref m))
-                                if m.contains("transaction ID mismatch") =>
-                            {
-                                None
+                        match dns_decode_response(payload, tx_id) {
+                            Err(DnsError::TransactionIdMismatch { .. }) => None,
+                            Err(DnsError::ResponseError(ResponseCode::NxDomain)) => {
+                                Some(Err((true, MetalNetError::DnsFailed(String::from("NXDOMAIN")))))
                             }
-                            Err(e) => Some(Err(e)),
+                            Err(err) => {
+                                Some(Err((false, MetalNetError::DnsFailed(format!("{err}")))))
+                            }
+                            Ok(msg) if msg.header.truncated => Some(Err((
+                                false,
+                                MetalNetError::DnsFailed(String::from(
+                                    "DNS response truncated (TC=1)",
+                                )),
+                            ))),
+                            Ok(msg) => {
+                                for rr in &msg.answers {
+                                    if rr.rclass == DnsClass::In
+                                        && let DnsRecordData::Aaaa(octets) = rr.data
+                                    {
+                                        return Some(Ok((
+                                            Ipv6Address::from_octets(octets),
+                                            rr.ttl,
+                                        )));
+                                    }
+                                }
+                                Some(Err((
+                                    false,
+                                    MetalNetError::DnsFailed(String::from(
+                                        "DNS response contained no IPv6 AAAA record",
+                                    )),
+                                )))
+                            }
                         }
                     })
                 {
@@ -731,18 +623,29 @@ impl MetalDnsResolver {
             };
 
             if let Some(res) = answer {
-                let (ip, raw_ttl) = res?;
-                let ttl_secs = u64::from(raw_ttl).clamp(MIN_DNS_TTL_SECS, MAX_DNS_TTL_SECS);
-                let expires_at_ns = now()
-                    .as_nanos()
-                    .saturating_add(ttl_secs.saturating_mul(1_000_000_000));
-                let mut st = self.state.borrow_mut();
-                if st.dns_cache_v6.len() >= MAX_DNS_CACHE_ENTRIES {
-                    st.dns_cache_v6.clear();
+                match res {
+                    Ok((ip, raw_ttl)) => {
+                        let ttl_secs = raw_ttl.clamp(MIN_DNS_TTL_SECS, MAX_DNS_TTL_SECS);
+                        self.state.borrow_mut().dns_cache.insert_records(
+                            &lower,
+                            RecordType::Aaaa,
+                            vec![DnsRecordData::Aaaa(ip.octets())],
+                            ttl_secs,
+                            now().as_nanos(),
+                        );
+                        return Ok(ip);
+                    }
+                    Err((is_nxdomain, err)) => {
+                        if is_nxdomain {
+                            self.state.borrow_mut().dns_cache.insert_negative(
+                                &lower,
+                                RecordType::Aaaa,
+                                now().as_nanos(),
+                            );
+                        }
+                        return Err(err);
+                    }
                 }
-                st.dns_cache_v6
-                    .insert(lower, DnsCacheEntryV6 { ip, expires_at_ns });
-                return Ok(ip);
             }
 
             let rem_ns = deadline_ns.saturating_sub(now().as_nanos());
